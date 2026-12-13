@@ -44,7 +44,7 @@ jobs:
           $ahead = [int](git rev-list "HEAD..upstream/main" --count).Trim()
           $hasRelease = $false
           try {
-            $relJson = gh release view --json tagName 2>$null
+            $relJson = gh release view --repo "${{ github.repository }}" --json tagName 2>$null
             if ($LASTEXITCODE -eq 0 -and $relJson) { $hasRelease = $true }
           } catch {}
 
@@ -131,7 +131,7 @@ jobs:
           }
 
           $notes = "Custom RustyFiles build from commit $sha (merged with upstream/main using -X theirs).`nIncludes: Persian/Shamsi RTL calendar, nearby Bluetooth scanning, Wi-Fi refresh/COM fix, battery percentage beside icon, and About updater."
-          gh release delete $tag --yes 2>$null
-          gh release create $tag @assets --title "RustyFiles Custom ($sha)" --notes $notes --latest
+          gh release delete $tag --repo "${{ github.repository }}" --yes 2>$null
+          gh release create $tag @assets --repo "${{ github.repository }}" --title "RustyFiles Custom ($sha)" --notes $notes --latest
         env:
           GH_TOKEN: ${{ github.token }}
