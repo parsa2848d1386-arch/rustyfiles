@@ -341,9 +341,12 @@ fn read(wlan: Option<&Wlan>) -> WifiSnapshot {
         snap.standard = wlan.standard(&guid);
         match wlan.networks(&guid) {
             Ok(raw) => snap.networks = merged(raw),
-            Err(code) if code == ERROR_ACCESS_DENIED.0 => snap.listing = Listing::Denied,
+            Err(code) if code == ERROR_ACCESS_DENIED.0 => {
+                log::info!("wifi: listing denied (Windows location permission off)");
+                snap.listing = Listing::Denied;
+            }
             // (the radio is going down, the interface is busy: an empty list until Windows says something again)
-            Err(code) => log::debug!("wifi: no list of networks ({code})"),
+            Err(code) => log::warn!("wifi: no list of networks ({code})"),
         }
     }
     snap
@@ -404,13 +407,14 @@ pub fn subscribe(callback: impl Fn(&WifiSnapshot) + Send + Sync + 'static) -> Wi
     let wake_tx = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-wifi".into()).spawn(move || {
         init_mta();
-        let wlan = Wlan::open();
+        let mut wlan = Wlan::open();
         // Windows' own notifications: a scan ended, a connection came or went, the radio changed
         let wake = Box::new(Wake(Mutex::new(wake_tx.clone())));
+        let register_wlan = |w: &Wlan| unsafe {
+            WlanRegisterNotification(w.0, WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM, true, Some(on_wlan), Some(&*wake as *const Wake as *const c_void), None, None);
+        };
         if let Some(w) = &wlan {
-            unsafe {
-                WlanRegisterNotification(w.0, WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM, true, Some(on_wlan), Some(&*wake as *const Wake as *const c_void), None, None);
-            }
+            register_wlan(w);
         }
         // the radio's own word (it is the switch Windows shows)
         let radio: Option<(Radio, i64)> = radio::find(Kind::WiFi).and_then(|r| {
@@ -437,7 +441,23 @@ pub fn subscribe(callback: impl Fn(&WifiSnapshot) + Send + Sync + 'static) -> Wi
         };
         tell(read(wlan.as_ref()));
         scan(&wlan);
-        'follow: while let Ok(msg) = rx.recv() {
+        let mut wait = Duration::from_millis(1500);
+        'follow: loop {
+            let msg = match rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if wlan.is_none() {
+                        wlan = Wlan::open();
+                        if let Some(w) = &wlan {
+                            register_wlan(w);
+                        }
+                    }
+                    tell(read(wlan.as_ref()));
+                    wait = Duration::from_secs(3);
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let mut want_scan = matches!(msg, Msg::Scan);
             if matches!(msg, Msg::Quit) {
                 break;
@@ -450,8 +470,17 @@ pub fn subscribe(callback: impl Fn(&WifiSnapshot) + Send + Sync + 'static) -> Wi
                     Err(_) => break,
                 }
             }
+            if wlan.is_none() {
+                wlan = Wlan::open();
+                if let Some(w) = &wlan {
+                    register_wlan(w);
+                }
+            }
             if want_scan {
                 scan(&wlan);
+                wait = Duration::from_millis(1200);
+            } else {
+                wait = Duration::from_secs(3);
             }
             tell(read(wlan.as_ref()));
         }

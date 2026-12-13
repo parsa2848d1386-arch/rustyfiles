@@ -5763,7 +5763,13 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::UpToDate => t!("rustyfiles güncel.").to_string(),
         State::Available(v) => format!("{} {v}", t!("Yeni sürüm var:")),
         // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
-        State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
+        State::Downloading(v, pct) => {
+            if crate::installer::is_custom_git() {
+                "Updating & building from GitHub…".to_string()
+            } else {
+                format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32))
+            }
+        }
         State::Ready(v) => format!("{} {v}. {}", t!("İndirildi:"), t!("Yeniden başlatınca uygulanır.")),
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
@@ -5799,7 +5805,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 check_updates_now(cx);
                 window.refresh();
             }))
-            .child(button("upd-download", p, t!("İndir"), |window, cx| {
+            .child(button("upd-download", p, if crate::installer::is_custom_git() { "Update now" } else { t!("İndir") }, |window, cx| {
                 download_update_now(cx);
                 window.refresh();
             }))

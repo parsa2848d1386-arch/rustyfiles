@@ -358,9 +358,88 @@ pub fn newer_than_waiting(target: &str, waiting: &str) -> bool {
     }
 }
 
+fn custom_updater_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let repo = std::path::PathBuf::from(r"C:\Users\DELL\.gemini\antigravity\scratch\rustyfiles");
+    let script = std::path::PathBuf::from(r"C:\Users\DELL\.gemini\antigravity\scratch\rustyfiles-updater\update-rustyfiles.ps1");
+    (repo.join(".git").exists() && script.is_file()).then_some((repo, script))
+}
+
+pub fn is_custom_git() -> bool {
+    custom_updater_paths().is_some()
+}
+
+fn no_window_cmd(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
+fn check_custom_git(repo: &Path, script: &Path, download: bool, quiet: bool) {
+    if !quiet {
+        set(State::Checking);
+    }
+    let fetch = no_window_cmd("git")
+        .args(["-C", &repo.to_string_lossy(), "-c", "http.version=HTTP/1.1", "fetch", "--depth", "50", "origin", "main"])
+        .output();
+    match fetch {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            set(State::Failed(if err.is_empty() { "git fetch failed".into() } else { err }));
+            return;
+        }
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    }
+    let count_out = no_window_cmd("git")
+        .args(["-C", &repo.to_string_lossy(), "rev-list", "HEAD..origin/main", "--count"])
+        .output();
+    let count: usize = match count_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            set(State::Failed(if err.is_empty() { "git rev-list failed".into() } else { err }));
+            return;
+        }
+        Err(e) => {
+            set(State::Failed(e.to_string()));
+            return;
+        }
+    };
+    if count == 0 {
+        set(State::UpToDate);
+    } else if download {
+        run_custom_update(script);
+    } else {
+        set(State::Available(format!("GitHub (+{count} commits)")));
+    }
+}
+
+fn run_custom_update(script: &Path) {
+    set(State::Downloading("GitHub".into(), 35));
+    let out = no_window_cmd("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script.to_string_lossy()])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => set(State::UpToDate),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stdout).lines().chain(String::from_utf8_lossy(&o.stderr).lines()).last().unwrap_or("Update failed").trim().to_string();
+            set(State::Failed(if err.is_empty() { "Update failed".into() } else { err }));
+        }
+        Err(e) => set(State::Failed(e.to_string())),
+    }
+}
+
 fn check_with(download: bool, quiet: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
+    }
+    if let Some((repo, script)) = custom_updater_paths() {
+        check_custom_git(&repo, &script, download, quiet);
+        return;
     }
     // the Store edition is the Store's to update (its policy: no updates of its own): asked whether the Store has one
     if rf_win::package::is_packaged() {
@@ -445,6 +524,10 @@ fn check_with(download: bool, quiet: bool) {
 pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
+    }
+    if let Some((_, script)) = custom_updater_paths() {
+        run_custom_update(&script);
+        return;
     }
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {

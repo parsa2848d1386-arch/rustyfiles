@@ -387,7 +387,9 @@ impl CalView {
         let secondary = look.pal.text_secondary().hsla();
         let hover = look.pal.hover_fill().hsla();
         let mut heads = h_flex().h(px(HEAD_H)).flex_shrink_0();
-        for wd in calendar::column_weekdays(self.first_dow) {
+        let wds = calendar::column_weekdays(self.first_dow);
+        let wd_iter: Vec<u8> = if self.persian { wds.into_iter().rev().collect() } else { wds.into_iter().collect() };
+        for wd in wd_iter {
             let label = if self.persian { calendar::jalali_day_short(wd) } else { calendar::day_short(wd, lang) };
             heads = heads.child(div().w(px(CELL_W)).flex().items_center().justify_center().text_xs().text_color(secondary).child(label));
         }
@@ -408,7 +410,8 @@ impl CalView {
         };
         for (r, row) in grid.iter().enumerate() {
             let mut line = h_flex().h(px(CELL_H)).flex_shrink_0();
-            for (c, cell) in row.iter().enumerate() {
+            let cells: Vec<&calendar::Cell> = if self.persian { row.iter().rev().collect() } else { row.iter().collect() };
+            for (c, cell) in cells.into_iter().enumerate() {
                 let date = cell.date;
                 let chosen = date == self.model.chosen && !cell.today;
                 let (text, fill) = if cell.today {
@@ -610,6 +613,8 @@ impl Render for CalView {
                     cx.stop_propagation();
                     if this.persian && matches!(k, Key::PageUp | Key::PageDown) {
                         this.step_view_month(if k == Key::PageUp { -1 } else { 1 });
+                    } else if this.persian && matches!(k, Key::Left | Key::Right) {
+                        this.model.key(if k == Key::Left { Key::Right } else { Key::Left });
                     } else {
                         this.model.key(k);
                     }
