@@ -377,7 +377,11 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
             _ => 2,
         },
         Detail::Bluetooth => match bt {
-            Some(b) if b.power == Power::On && !b.devices.is_empty() => b.devices.len() + 1,
+            Some(b) if b.power == Power::On => {
+                let paired = b.devices.len();
+                let nearby = if b.nearby.is_empty() { 0 } else { b.nearby.len() + 1 };
+                if paired == 0 && nearby == 0 { 2 } else { paired + nearby + 1 }
+            }
             _ => 2,
         },
         Detail::Network => net.map_or(0, |n| network_rows(n, Words { tr: |s| s, pct: |_| String::new() }).len()) + 1,
@@ -1033,7 +1037,7 @@ mod tests {
 
     fn bt(power: Power, connected: &[&str]) -> BluetoothSnapshot {
         let connected: Vec<String> = connected.iter().map(|s| s.to_string()).collect();
-        BluetoothSnapshot { available: true, power, devices: rf_win::sysstatus::bluetooth::devices_of(Vec::new(), &connected), connected, version: None }
+        BluetoothSnapshot { available: true, power, devices: rf_win::sysstatus::bluetooth::devices_of(Vec::new(), &connected), connected, nearby: Vec::new(), version: None }
     }
 
     fn bat(percent: Option<u8>, charging: bool, on_ac: bool, saver: bool) -> BatterySnapshot {
@@ -1307,6 +1311,9 @@ mod tests {
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::Off, &[])), None), 2);
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::On, &[])), None), 2);
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::On, &["Fare", "Klavye"])), None), 3);
+        let mut with_nearby = bt(Power::On, &["Fare"]);
+        with_nearby.nearby.push(rf_win::sysstatus::bluetooth::NearbyDevice { id: "id1".into(), name: "Speaker".into(), address: None, is_le: false });
+        assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&with_nearby), None), 4);
         // the cable: its state, its address when there is one, the link
         let mut eth = net(Link::Ethernet, Reach::Internet);
         assert_eq!(detail_rows(Detail::Network, None, None, None, None, Some(&eth)), 2);

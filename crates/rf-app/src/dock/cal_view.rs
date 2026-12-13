@@ -147,6 +147,7 @@ pub struct CalView {
     pattern: String,
     am: String,
     pm: String,
+    persian: bool,
     /// The seconds' ticker; it exists only while the panel is open.
     _tick: Option<Task<()>>,
     /// The day under the pointer (cell index in the grid). The hover look comes from this state and a repaint at once: a style-only
@@ -172,6 +173,7 @@ impl CalView {
             pattern: "HH:mm:ss".into(),
             am: "AM".into(),
             pm: "PM".into(),
+            persian: calendar::is_persian_calendar(),
             _tick: None,
         }
     }
@@ -190,6 +192,7 @@ impl CalView {
         self.model = CalModel::new(calendar::today());
         self.first_dow = calendar::first_day_of_week();
         self.pattern = calendar::long_time_pattern();
+        self.persian = calendar::is_persian_calendar();
         let f = clock::system_formats();
         self.am = f.am;
         self.pm = f.pm;
@@ -305,12 +308,36 @@ impl CalView {
             .collect()
     }
 
+    fn can_step_view(&self, n: i32) -> bool {
+        if self.persian {
+            let cur = calendar::to_jalali(self.model.chosen);
+            let next = calendar::to_jalali(calendar::jalali_add_months(self.model.chosen, n));
+            next.0 != cur.0 || next.1 != cur.1
+        } else {
+            self.model.can_step(n)
+        }
+    }
+
+    fn step_view_month(&mut self, n: i32) {
+        if self.persian {
+            self.model.chosen = calendar::jalali_add_months(self.model.chosen, n);
+        } else {
+            self.model.step_month(n);
+        }
+    }
+
     // ------------------------------------------------------------------ drawing the parts
 
     fn render_nav(&self, look: &Look, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
-        let (prev_ok, next_ok) = (self.model.can_step(-1), self.model.can_step(1));
+        let (prev_ok, next_ok) = (self.can_step_view(-1), self.can_step_view(1));
         let (prev_focus, title_focus, next_focus) = (self.stop("cal-prev", 0, cx), self.stop("cal-title", 0, cx), self.stop("cal-next", 0, cx));
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
+        let nav_title = if self.persian {
+            let (jy, jm, _) = calendar::to_jalali(self.model.chosen);
+            calendar::jalali_month_title(jy, jm)
+        } else {
+            calendar::month_title(self.model.chosen.year, self.model.chosen.month, lang)
+        };
         let title = div()
             .id("cal-title")
             .flex_1()
@@ -330,7 +357,7 @@ impl CalView {
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Bugüne dön")).build(w, cx))
-            .child(calendar::month_title(self.model.chosen.year, self.model.chosen.month, lang))
+            .child(nav_title)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model.go_today();
                 cx.notify();
@@ -343,13 +370,13 @@ impl CalView {
             .child(title)
             .child(
                 panel_parts::round_button("cal-prev", L::ChevronLeft, 32.0, look, Some(&prev_focus), Some(t!("Önceki ay")), prev_ok).on_click(cx.listener(|this, _, _, cx| {
-                    this.model.step_month(-1);
+                    this.step_view_month(-1);
                     cx.notify();
                 })),
             )
             .child(
                 panel_parts::round_button("cal-next", L::ChevronRight, 32.0, look, Some(&next_focus), Some(t!("Sonraki ay")), next_ok).on_click(cx.listener(|this, _, _, cx| {
-                    this.model.step_month(1);
+                    this.step_view_month(1);
                     cx.notify();
                 })),
             )
@@ -361,10 +388,16 @@ impl CalView {
         let hover = look.pal.hover_fill().hsla();
         let mut heads = h_flex().h(px(HEAD_H)).flex_shrink_0();
         for wd in calendar::column_weekdays(self.first_dow) {
-            heads = heads.child(div().w(px(CELL_W)).flex().items_center().justify_center().text_xs().text_color(secondary).child(calendar::day_short(wd, lang)));
+            let label = if self.persian { calendar::jalali_day_short(wd) } else { calendar::day_short(wd, lang) };
+            heads = heads.child(div().w(px(CELL_W)).flex().items_center().justify_center().text_xs().text_color(secondary).child(label));
         }
         let mut rows = v_flex().flex_shrink_0().child(heads);
-        let grid = self.model.grid(self.first_dow);
+        let grid = if self.persian {
+            let (jy, jm, _) = calendar::to_jalali(self.model.chosen);
+            calendar::jalali_month_grid(jy, jm, self.first_dow, Some(self.model.today))
+        } else {
+            self.model.grid(self.first_dow)
+        };
         // the days of the grid that have an event: a dot under the number
         let marked: std::collections::HashSet<Date> = match (grid.first().and_then(|r| r.first()), grid.last().and_then(|r| r.last())) {
             (Some(a), Some(b)) if super::cal_feed::has_feed() => super::cal_feed::events(a.date, b.date)
@@ -412,7 +445,7 @@ impl CalView {
                                 .when(is_hot && fill.is_none(), move |d| d.bg(hover))
                                 .when(is_hot, |d| d.shadow_md())
                                 .relative()
-                                .child(date.day.to_string())
+                                .child(if self.persian { calendar::to_jalali(date).2.to_string() } else { date.day.to_string() })
                                 .when(marked.contains(&date), |d| {
                                     d.child(div().absolute().bottom(px(3.)).size(px(4.)).rounded_full().bg(if cell.today { look.on_accent } else { look.accent }))
                                 }),
@@ -520,7 +553,20 @@ impl Render for CalView {
             .gap(px(GAP))
             .opacity(frame.opacity)
             .mt(px(frame.drop_px))
-            .child(div().h(px(DATE_H)).flex_shrink_0().flex().items_center().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(calendar::long_date(self.model.today, lang)))
+            .child(if self.persian {
+                let greg = format!("{:04}-{:02}-{:02}", self.model.today.year, self.model.today.month, self.model.today.day);
+                h_flex()
+                    .h(px(DATE_H))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().min_w_0().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(calendar::jalali_long_date(self.model.today)))
+                    .child(div().flex_shrink_0().text_xs().text_color(look.pal.text_secondary().hsla()).child(greg))
+                    .into_any_element()
+            } else {
+                div().h(px(DATE_H)).flex_shrink_0().flex().items_center().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(calendar::long_date(self.model.today, lang)).into_any_element()
+            })
             .child(self.render_nav(&look, lang, cx))
             .child(self.render_grid(&look, lang, cx))
             .children(self.render_agenda(&look))
@@ -562,7 +608,11 @@ impl Render for CalView {
                     }
                 } else if let Some(k) = Key::from_name(key) {
                     cx.stop_propagation();
-                    this.model.key(k);
+                    if this.persian && matches!(k, Key::PageUp | Key::PageDown) {
+                        this.step_view_month(if k == Key::PageUp { -1 } else { 1 });
+                    } else {
+                        this.model.key(k);
+                    }
                     cx.notify();
                 }
             }))

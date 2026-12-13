@@ -9,11 +9,13 @@
 //!
 //! A machine without a Bluetooth radio (no adapter, or the driver is off) gives `available: false` and the tile is left out.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
-use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher};
+use windows::Devices::Enumeration::{DeviceInformation, DevicePairingResultStatus, DeviceWatcher};
 use windows::Devices::Radios::Radio;
 use windows::Foundation::TypedEventHandler;
 
@@ -89,6 +91,15 @@ pub fn devices_of(paired: Vec<String>, connected: &[String]) -> Vec<Device> {
     out
 }
 
+/// One discovered unpaired Bluetooth device nearby.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct NearbyDevice {
+    pub id: String,
+    pub name: String,
+    pub address: Option<String>,
+    pub is_le: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BluetoothSnapshot {
     /// There is a Bluetooth radio.
@@ -98,6 +109,8 @@ pub struct BluetoothSnapshot {
     pub connected: Vec<String>,
     /// The paired devices, the connected ones first (`devices_of`). Empty while the radio is off.
     pub devices: Vec<Device>,
+    /// Unpaired nearby Bluetooth devices discovered while the panel is open.
+    pub nearby: Vec<NearbyDevice>,
     /// The adapter's Bluetooth version ("5.4"), when Windows tells its LMP version.
     pub version: Option<&'static str>,
 }
@@ -130,24 +143,25 @@ pub fn subscribe(callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) 
     let wake = tx.clone();
     let spawned = std::thread::Builder::new().name("rf-bluetooth".into()).spawn(move || {
         init_mta();
-        let mut keep = Follow::new(&wake);
+        let nearby_map: Arc<Mutex<HashMap<String, NearbyDevice>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut keep = Follow::new(&wake, &nearby_map);
         let mut last: Option<BluetoothSnapshot> = None;
         let mut tell = |s: BluetoothSnapshot| {
             if last.as_ref() != Some(&s) {
                 // (counts only: no name and no address goes into the log)
                 let count = |has: fn(&Device) -> bool| s.devices.iter().filter(|d| has(d)).count();
-                log::info!("bluetooth: {} connected, {} with music, {} with voice, {} with a battery", s.connected.len(), count(|d| d.music), count(|d| d.voice), count(|d| d.battery.is_some()));
+                log::info!("bluetooth: {} connected, {} nearby, {} with music, {} with voice, {} with a battery", s.connected.len(), s.nearby.len(), count(|d| d.music), count(|d| d.voice), count(|d| d.battery.is_some()));
                 callback(&s);
                 last = Some(s);
             }
         };
-        tell(read());
+        tell(read(&nearby_map));
         loop {
             let msg = match rx.recv_timeout(REFRESH) {
                 Ok(msg) => msg,
                 // (music or voice can come or go with no word from the connection watchers: look again; the same reading is not told)
                 Err(RecvTimeoutError::Timeout) => {
-                    tell(read());
+                    tell(read(&nearby_map));
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -166,8 +180,8 @@ pub fn subscribe(callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) 
                 }
             }
             // the radio may have appeared or gone since the handlers were put on it
-            keep.refresh_radio(&wake);
-            tell(read());
+            keep.refresh_radio(&wake, &nearby_map);
+            tell(read(&nearby_map));
         }
         keep.stop();
     });
@@ -182,14 +196,32 @@ pub fn subscribe(callback: impl Fn(&BluetoothSnapshot) + Send + Sync + 'static) 
 /// Reads once on the calling thread (a probe). Blocks.
 pub fn read_once() -> BluetoothSnapshot {
     init_mta();
-    read()
+    let empty = Mutex::new(HashMap::new());
+    read(&empty)
+}
+
+/// Attempts to pair an unpaired nearby Bluetooth device by its WinRT device id.
+/// Returns `Ok(true)` if paired (or already paired), `Ok(false)` if interactive pairing in Windows Settings is needed.
+pub fn pair_device(id: &str) -> Result<bool, String> {
+    init_mta();
+    let di = DeviceInformation::CreateFromIdAsync(&id.into()).and_then(|op| op.join()).map_err(|e| e.to_string())?;
+    let pairing = di.Pairing().map_err(|e| e.to_string())?;
+    if pairing.IsPaired().unwrap_or(false) {
+        return Ok(true);
+    }
+    if !pairing.CanPair().unwrap_or(false) {
+        return Ok(false);
+    }
+    let res = pairing.PairAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
+    let status = res.Status().map_err(|e| e.to_string())?;
+    Ok(status == DevicePairingResultStatus::Paired || status == DevicePairingResultStatus::AlreadyPaired)
 }
 
 fn radio() -> Option<Radio> {
     super::radio::find(super::radio::Kind::Bluetooth)
 }
 
-fn read() -> BluetoothSnapshot {
+fn read(nearby_map: &Mutex<HashMap<String, NearbyDevice>>) -> BluetoothSnapshot {
     let Some(radio) = radio() else { return BluetoothSnapshot::default() };
     let power = super::radio::power_of(&radio);
     let version = adapter_version();
@@ -203,8 +235,49 @@ fn read() -> BluetoothSnapshot {
     let sounds = super::btaudio::sounds();
     let devices = with_details(devices_of(paired, &connected), &addresses, &super::btaudio::battery_levels(), &super::btaudio::audio_of(&sounds), &super::btaudio::sound_links(&sounds));
     // (the names the tile tells are the rows' own: a device listed twice is told once, by the name its row has)
-    let connected = devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
-    BluetoothSnapshot { available: true, power, connected, devices, version }
+    let connected: Vec<String> = devices.iter().filter(|d| d.connected).map(|d| d.name.clone()).collect();
+    let nearby = nearby_of(nearby_map, &devices);
+    BluetoothSnapshot { available: true, power, connected, devices, nearby, version }
+}
+
+fn nearby_of(nearby_map: &Mutex<HashMap<String, NearbyDevice>>, paired: &[Device]) -> Vec<NearbyDevice> {
+    let Ok(guard) = nearby_map.lock() else { return Vec::new() };
+    let mut out: Vec<NearbyDevice> = Vec::new();
+    for d in guard.values() {
+        let name = d.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let already_paired = paired.iter().any(|p| {
+            p.name.eq_ignore_ascii_case(name) || (d.address.is_some() && p.address == d.address)
+        });
+        if already_paired {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|o| {
+            (d.address.is_some() && o.address == d.address) || o.name.eq_ignore_ascii_case(name)
+        }) {
+            if !d.is_le && existing.is_le {
+                *existing = d.clone();
+            }
+            continue;
+        }
+        out.push(d.clone());
+    }
+    out.sort_by_key(|d| d.name.to_lowercase());
+    out.truncate(20);
+    out
+}
+
+fn unpaired_selectors() -> Vec<(windows::core::HSTRING, bool)> {
+    let mut v = Vec::new();
+    if let Ok(s) = BluetoothDevice::GetDeviceSelectorFromPairingState(false) {
+        v.push((s, false));
+    }
+    if let Ok(s) = BluetoothLEDevice::GetDeviceSelectorFromPairingState(false) {
+        v.push((s, true));
+    }
+    v
 }
 
 fn paired_selectors() -> Vec<windows::core::HSTRING> {
@@ -257,12 +330,13 @@ fn found(selectors: Vec<windows::core::HSTRING>) -> (Vec<String>, Vec<(String, S
 struct Follow {
     radio: Option<(Radio, i64)>,
     watchers: Vec<(DeviceWatcher, i64, i64, i64)>,
+    nearby_watchers: Vec<(DeviceWatcher, i64, i64, i64)>,
 }
 
 impl Follow {
-    fn new(wake: &Sender<Msg>) -> Follow {
-        let mut f = Follow { radio: None, watchers: Vec::new() };
-        f.refresh_radio(wake);
+    fn new(wake: &Sender<Msg>, nearby_map: &Arc<Mutex<HashMap<String, NearbyDevice>>>) -> Follow {
+        let mut f = Follow { radio: None, watchers: Vec::new(), nearby_watchers: Vec::new() };
+        f.refresh_radio(wake, nearby_map);
         for sel in selectors() {
             let Ok(w) = DeviceInformation::CreateWatcherAqsFilter(&sel) else { continue };
             let (a, u, r) = (poke(wake), poke(wake), poke(wake));
@@ -289,12 +363,100 @@ impl Follow {
         f
     }
 
+    fn sync_nearby(&mut self, on: bool, wake: &Sender<Msg>, nearby_map: &Arc<Mutex<HashMap<String, NearbyDevice>>>) {
+        if !on {
+            self.stop_nearby(nearby_map);
+            return;
+        }
+        if !self.nearby_watchers.is_empty() {
+            return;
+        }
+        for (sel, is_le) in unpaired_selectors() {
+            let Ok(w) = DeviceInformation::CreateWatcherAqsFilter(&sel) else { continue };
+            let (map_a, wake_a) = (nearby_map.clone(), wake.clone());
+            let (map_u, wake_u) = (nearby_map.clone(), wake.clone());
+            let (map_r, wake_r) = (nearby_map.clone(), wake.clone());
+            let tokens = (
+                w.Added(&TypedEventHandler::new(move |_, di: windows_core::Ref<DeviceInformation>| {
+                    if let Some(di) = di.as_ref()
+                        && let (Ok(id), Ok(name)) = (di.Id(), di.Name())
+                    {
+                        let id_str = id.to_string();
+                        let name_str = name.to_string();
+                        if !name_str.trim().is_empty() {
+                            let address = super::btaudio::address_of_winrt_id(&id_str);
+                            if let Ok(mut g) = map_a.lock() {
+                                g.insert(id_str.clone(), NearbyDevice { id: id_str, name: name_str, address, is_le });
+                            }
+                            let _ = wake_a.send(Msg::Read);
+                        }
+                    }
+                    Ok(())
+                })),
+                w.Updated(&TypedEventHandler::new(move |_, upd: windows_core::Ref<windows::Devices::Enumeration::DeviceInformationUpdate>| {
+                    if let Some(upd) = upd.as_ref()
+                        && let Ok(id) = upd.Id()
+                    {
+                        let id_str = id.to_string();
+                        let missing = map_u.lock().map(|g| !g.contains_key(&id_str)).unwrap_or(false);
+                        if missing
+                            && let Some(di) = DeviceInformation::CreateFromIdAsync(&id).ok().and_then(|op| op.join().ok())
+                            && let Ok(name) = di.Name()
+                        {
+                            let name_str = name.to_string();
+                            if !name_str.trim().is_empty() {
+                                let address = super::btaudio::address_of_winrt_id(&id_str);
+                                if let Ok(mut g) = map_u.lock() {
+                                    g.insert(id_str.clone(), NearbyDevice { id: id_str, name: name_str, address, is_le });
+                                }
+                                let _ = wake_u.send(Msg::Read);
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                w.Removed(&TypedEventHandler::new(move |_, upd: windows_core::Ref<windows::Devices::Enumeration::DeviceInformationUpdate>| {
+                    if let Some(upd) = upd.as_ref()
+                        && let Ok(id) = upd.Id()
+                    {
+                        let id_str = id.to_string();
+                        let removed = map_r.lock().ok().and_then(|mut g| g.remove(&id_str)).is_some();
+                        if removed {
+                            let _ = wake_r.send(Msg::Read);
+                        }
+                    }
+                    Ok(())
+                })),
+            );
+            if let (Ok(a), Ok(u), Ok(r)) = tokens
+                && w.Start().is_ok()
+            {
+                self.nearby_watchers.push((w, a, u, r));
+            }
+        }
+    }
+
+    fn stop_nearby(&mut self, nearby_map: &Arc<Mutex<HashMap<String, NearbyDevice>>>) {
+        for (w, a, u, r) in self.nearby_watchers.drain(..) {
+            let _ = w.Stop();
+            let _ = w.RemoveAdded(a);
+            let _ = w.RemoveUpdated(u);
+            let _ = w.RemoveRemoved(r);
+        }
+        if let Ok(mut g) = nearby_map.lock() {
+            g.clear();
+        }
+    }
+
     /// Puts the state handler on the radio (again, when there is a different one than before).
-    fn refresh_radio(&mut self, wake: &Sender<Msg>) {
+    fn refresh_radio(&mut self, wake: &Sender<Msg>, nearby_map: &Arc<Mutex<HashMap<String, NearbyDevice>>>) {
         let Some(r) = radio() else {
             self.radio = None;
+            self.stop_nearby(nearby_map);
             return;
         };
+        let on = super::radio::power_of(&r) == Power::On;
+        self.sync_nearby(on, wake, nearby_map);
         if self.radio.as_ref().is_some_and(|(old, _)| *old == r) {
             return;
         }
@@ -315,6 +477,12 @@ impl Follow {
             let _ = r.RemoveStateChanged(t);
         }
         for (w, a, u, r) in self.watchers.drain(..) {
+            let _ = w.Stop();
+            let _ = w.RemoveAdded(a);
+            let _ = w.RemoveUpdated(u);
+            let _ = w.RemoveRemoved(r);
+        }
+        for (w, a, u, r) in self.nearby_watchers.drain(..) {
             let _ = w.Stop();
             let _ = w.RemoveAdded(a);
             let _ = w.RemoveUpdated(u);

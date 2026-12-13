@@ -223,6 +223,163 @@ pub fn long_date(d: Date, lang: Lang) -> String {
     }
 }
 
+// ------------------------------------------------------------------ Persian (Shamsi / Jalali)
+
+const JALALI_BREAKS: [i32; 20] = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178];
+const MONTHS_FA: [&str; 12] = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"];
+const DAYS_FA: [&str; 7] = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه", "یکشنبه"];
+const DAYS_SHORT_FA: [&str; 7] = ["د", "س", "چ", "پ", "ج", "ش", "ی"];
+
+fn jalali_cal(jy: i32) -> (bool, i32, i32) {
+    let gy = jy + 621;
+    let mut leap_j = -14i32;
+    let mut jp = JALALI_BREAKS[0];
+    let mut jump = 0i32;
+    for &jm in &JALALI_BREAKS[1..] {
+        jump = jm - jp;
+        if jy < jm {
+            break;
+        }
+        leap_j += (jump / 33) * 8 + (jump % 33) / 4;
+        jp = jm;
+    }
+    let mut n = jy - jp;
+    leap_j += (n / 33) * 8 + ((n % 33) + 3) / 4;
+    if jump % 33 == 4 && jump - n == 4 {
+        leap_j += 1;
+    }
+    let leap_g = gy / 4 - ((gy / 100 + 1) * 3) / 4 - 150;
+    let march = 20 + leap_j - leap_g;
+    if jump - n < 6 {
+        n = n - jump + ((jump + 4) / 33) * 33;
+    }
+    let mut leap = (((n + 1) % 33) - 1) % 4;
+    if leap == -1 {
+        leap = 4;
+    }
+    (leap == 0, gy, march)
+}
+
+fn g2d(gy: i32, gm: i32, gd: i32) -> i32 {
+    let mut d = ((gy + (gm - 8) / 6 + 100_100) * 1461) / 4 + (153 * ((gm + 9) % 12) + 2) / 5 + gd - 34_840_408;
+    d = d - (((gy + 100_100 + (gm - 8) / 6) / 100) * 3) / 4 + 752;
+    d
+}
+
+fn d2g(jdn: i32) -> (i32, u8, u8) {
+    let mut j = 4 * jdn + 139_361_631;
+    j = j + ((((4 * jdn + 183_187_720) / 146_097) * 3) / 4) * 4 - 3908;
+    let i = ((j % 1461) / 4) * 5 + 308;
+    let gd = ((i % 153) / 5 + 1) as u8;
+    let gm = (((i / 153) % 12) + 1) as u8;
+    let gy = j / 1461 - 100_100 + (8 - i32::from(gm)) / 6;
+    (gy, gm, gd)
+}
+
+pub fn is_jalali_leap(jy: i32) -> bool {
+    jalali_cal(jy).0
+}
+
+pub fn jalali_days_in_month(jy: i32, jm: u8) -> u8 {
+    match jm {
+        1..=6 => 31,
+        7..=11 => 30,
+        12 if is_jalali_leap(jy) => 30,
+        12 => 29,
+        _ => 0,
+    }
+}
+
+/// Converts a Gregorian [`Date`] to Shamsi `(year, month, day)`.
+pub fn to_jalali(g: Date) -> (i32, u8, u8) {
+    let jdn = g2d(g.year, i32::from(g.month), i32::from(g.day));
+    let (gy, _, _) = d2g(jdn);
+    let mut jy = gy - 621;
+    let (_, _, march) = jalali_cal(jy);
+    let jdn1f = g2d(gy, 3, march);
+    let mut k = jdn - jdn1f;
+    if k >= 0 {
+        if k <= 185 {
+            let jm = (1 + k / 31) as u8;
+            let jd = ((k % 31) + 1) as u8;
+            return (jy, jm, jd);
+        }
+        k -= 186;
+    } else {
+        jy -= 1;
+        k += 179;
+        if is_jalali_leap(jy) {
+            k += 1;
+        }
+    }
+    let jm = (7 + k / 30) as u8;
+    let jd = ((k % 30) + 1) as u8;
+    (jy, jm, jd)
+}
+
+/// Converts a Shamsi `(year, month, day)` to a Gregorian [`Date`].
+pub fn from_jalali(jy: i32, jm: u8, jd: u8) -> Option<Date> {
+    if !(1..=12).contains(&jm) || jd < 1 || jd > jalali_days_in_month(jy, jm) {
+        return None;
+    }
+    let (_, gy, march) = jalali_cal(jy);
+    let jm_i = i32::from(jm);
+    let jdn = g2d(gy, 3, march) + (jm_i - 1) * 31 - (jm_i / 7) * (jm_i - 7) + i32::from(jd) - 1;
+    let (y, m, d) = d2g(jdn);
+    Date::new(y, m, d)
+}
+
+/// Steps a Gregorian [`Date`] by `n` Shamsi months, clamping the Shamsi day to the target month and the result to [`MIN_YEAR`]..=[`MAX_YEAR`].
+pub fn jalali_add_months(g: Date, n: i32) -> Date {
+    let (jy, jm, jd) = to_jalali(g);
+    let index = jy * 12 + i32::from(jm) - 1 + n;
+    let (ny, nm) = (index.div_euclid(12), (index.rem_euclid(12) + 1) as u8);
+    let nd = jd.min(jalali_days_in_month(ny, nm));
+    from_jalali(ny, nm, nd).unwrap_or(g).clamped()
+}
+
+/// Six-row grid for the Shamsi month `(jy, jm)`. Each cell carries its exact Gregorian [`Date`].
+pub fn jalali_month_grid(jy: i32, jm: u8, first_dow: u8, today: Option<Date>) -> Grid {
+    let jm = jm.clamp(1, 12);
+    let first = from_jalali(jy, jm, 1).unwrap_or(Date::first());
+    let back = i64::from((first.weekday() + 7 - first_dow % 7) % 7);
+    let start = first.days() - back;
+    std::array::from_fn(|row| {
+        std::array::from_fn(|col| {
+            let date = Date::from_days(start + (row * 7 + col) as i64);
+            let (cjy, cjm, _) = to_jalali(date);
+            Cell { date, in_month: cjy == jy && cjm == jm, today: today == Some(date) }
+        })
+    })
+}
+
+pub fn jalali_month_name(jm: u8) -> &'static str {
+    MONTHS_FA.get(usize::from(jm).wrapping_sub(1)).copied().unwrap_or("")
+}
+
+pub fn jalali_day_name(weekday: u8) -> &'static str {
+    DAYS_FA.get(usize::from(weekday)).copied().unwrap_or("")
+}
+
+pub fn jalali_day_short(weekday: u8) -> &'static str {
+    DAYS_SHORT_FA.get(usize::from(weekday)).copied().unwrap_or("")
+}
+
+pub fn jalali_month_title(jy: i32, jm: u8) -> String {
+    format!("\u{202B}{} {jy}\u{202C}", jalali_month_name(jm))
+}
+
+pub fn jalali_long_date(g: Date) -> String {
+    let (jy, jm, jd) = to_jalali(g);
+    format!("\u{202B}{} {jd} {} {jy}\u{202C}", jalali_day_name(g.weekday()), jalali_month_name(jm))
+}
+
+/// True when Windows' user locale uses the Persian calendar (`LOCALE_ICALENDARTYPE == 22`) or a `fa` locale.
+pub fn is_persian_calendar() -> bool {
+    use windows::Win32::Globalization::{LOCALE_ICALENDARTYPE, LOCALE_SNAME};
+    locale_text(LOCALE_ICALENDARTYPE).trim() == "22" || locale_text(LOCALE_SNAME).to_ascii_lowercase().starts_with("fa")
+}
+
 // ------------------------------------------------------------------ the keyboard
 
 /// The keys the grid answers to.
@@ -556,5 +713,22 @@ mod tests {
         let t = today();
         assert!((MIN_YEAR..=MAX_YEAR).contains(&t.year));
         assert!(Date::new(t.year, t.month, t.day).is_some());
+    }
+
+    #[test]
+    fn jalali_conversion_matches_official_calendar_and_round_trips() {
+        assert_eq!(to_jalali(d(2026, 12, 13)), (1405, 9, 22));
+        assert_eq!(from_jalali(1405, 9, 22), Some(d(2026, 12, 13)));
+        assert_eq!(to_jalali(d(2025, 3, 20)), (1403, 12, 30));
+        assert!(is_jalali_leap(1403));
+        assert!(!is_jalali_leap(1404));
+        assert!(!is_jalali_leap(1405));
+        assert_eq!(from_jalali(1404, 12, 30), None);
+        assert_eq!(to_jalali(d(2026, 3, 21)), (1405, 1, 1));
+        for days in d(1900, 1, 1).days()..=d(2100, 12, 31).days() {
+            let g = Date::from_days(days);
+            let (jy, jm, jd) = to_jalali(g);
+            assert_eq!(from_jalali(jy, jm, jd), Some(g), "round-trip failed for {g:?}");
+        }
     }
 }

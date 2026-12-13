@@ -235,6 +235,8 @@ pub struct CcView {
     wifi_auto: bool,
     /// The Bluetooth device (its address) whose sound was asked to connect (`true`) or to let go, and when.
     bt_busy: Option<(String, bool, Instant)>,
+    /// Nearby Bluetooth device id currently pairing.
+    bt_pairing: Option<(String, Instant)>,
     /// The slider being dragged right now.
     drag: Option<usize>,
     /// The volume the slider shows while the user drags it and until Windows has answered (the snapshot may lag a moment).
@@ -333,6 +335,7 @@ impl CcView {
             wifi_bad: false,
             wifi_auto: true,
             bt_busy: None,
+            bt_pairing: None,
             drag: None,
             vol_drag: None,
             last_volume_chime: None,
@@ -823,6 +826,27 @@ impl CcView {
         });
         self.bt_busy = Some((address, connect, Instant::now()));
         self.redraw_in(BT_WAIT + Duration::from_millis(100), cx);
+        cx.notify();
+    }
+
+    fn pair_bt(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        let dev_id = id.to_string();
+        self.bt_pairing = Some((dev_id.clone(), Instant::now()));
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { bluetooth::pair_device(&dev_id) }).await;
+            let _ = this.update(cx, |me, cx| {
+                me.bt_pairing = None;
+                match res {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => me.open_settings("ms-settings:bluetooth", cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1896,7 +1920,7 @@ impl CcView {
         match b.power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Bluetooth kapalı"), look)),
-            RadioPower::On if b.devices.is_empty() => rows.push(self.detail_line(t!("Eşleşmiş cihaz yok"), look)),
+            RadioPower::On if b.devices.is_empty() && b.nearby.is_empty() => rows.push(self.detail_line("Looking for nearby devices…", look)),
             RadioPower::On => {
                 for (i, d) in b.devices.iter().enumerate() {
                     let icon = if d.audio {
@@ -1933,6 +1957,16 @@ impl CcView {
                         None => self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), battery, None, look, click, cx),
                     };
                     rows.push(row);
+                }
+                if !b.nearby.is_empty() {
+                    rows.push(self.detail_line("Nearby devices", look));
+                    for (i, d) in b.nearby.iter().enumerate() {
+                        let pairing = self.bt_pairing.as_ref().is_some_and(|(id, at)| id == &d.id && at.elapsed() < BT_WAIT);
+                        let note = Some(if pairing { "Pairing…" } else { "Pair" }.to_string());
+                        let dev_id = d.id.clone();
+                        let click: RowClick = Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.pair_bt(&dev_id, cx));
+                        rows.push(self.detail_row(("cc-bt-nearby", i), Some(L::Bluetooth), d.name.clone(), note, None, look, Some(click), cx));
+                    }
                 }
             }
         }

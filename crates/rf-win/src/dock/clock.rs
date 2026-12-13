@@ -231,7 +231,16 @@ pub fn system_lines(seconds: bool) -> ClockLines {
     if seconds {
         f.time = locale_string(LOCALE_STIMEFORMAT).unwrap_or_else(|| "HH:mm:ss".into());
     }
-    lines(&local_time(), &f)
+    let mut t = local_time();
+    if super::calendar::is_persian_calendar()
+        && let Some(g) = super::calendar::Date::new(i32::from(t.year), t.month, t.day)
+    {
+        let (jy, jm, jd) = super::calendar::to_jalali(g);
+        t.year = jy as u16;
+        t.month = jm;
+        t.day = jd;
+    }
+    lines(&t, &f)
 }
 
 #[cfg(test)]

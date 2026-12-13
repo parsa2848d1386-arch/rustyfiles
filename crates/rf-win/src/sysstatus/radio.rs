@@ -64,8 +64,13 @@ pub fn read_once(kind: Kind) -> Option<Power> {
 /// Switches the radio on the calling thread and waits for Windows' answer (an MTA thread; a second or two).
 pub fn set_blocking(kind: Kind, on: bool) -> Result<(), String> {
     let allowed = |s: RadioAccessStatus, what: &str| if s == RadioAccessStatus::Allowed { Ok(()) } else { Err(format!("{what}: Windows said no ({})", s.0)) };
-    let access = Radio::RequestAccessAsync().and_then(|op| op.join()).map_err(|e| e.to_string())?;
-    allowed(access, "access to the radios")?;
+    // Non-packaged desktop apps on an MTA thread can hit RPC_E_CHANGED_MODE (0x80010106) inside RequestAccessAsync;
+    // try RequestAccessAsync, and only abort if Windows explicitly denied access.
+    if let Ok(op) = Radio::RequestAccessAsync()
+        && let Ok(access) = op.join()
+    {
+        allowed(access, "access to the radios")?;
+    }
     let radio = find(kind).ok_or("the machine has no such radio")?;
     let answer = radio.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|op| op.join()).map_err(|e| e.to_string())?;
     allowed(answer, "the switch")
