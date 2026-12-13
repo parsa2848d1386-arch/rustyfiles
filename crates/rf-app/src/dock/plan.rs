@@ -176,6 +176,7 @@ pub fn keeps_last_reading(location: bool, outcome: &rf_win::weather::Outcome, si
 // ---- the right island: [network] [volume] | [time / date] [bell]
 
 pub const BUTTON: f32 = 32.0;
+pub const BATTERY_LEVEL_EXTRA: f32 = 28.0;
 pub const RIGHT_GAP: f32 = 4.0;
 /// Space around the thin separator.
 pub const RIGHT_SEP_GAP: f32 = 8.0;

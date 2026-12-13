@@ -334,10 +334,19 @@ impl RightIsland {
 
     /// Whether the pointer at `cursor` is on this button.
     fn status_hit(&self, which: Status, cursor: (i32, i32), cx: &App) -> bool {
-        let cursor = if super::host::vertical(cx) { (cursor.1, cursor.0) } else { cursor };
+        let vertical = super::host::vertical(cx);
+        let cursor = if vertical { (cursor.1, cursor.0) } else { cursor };
         let Some((first, step, button, glass)) = self.status_geo(cx) else { return false };
-        let Some(i) = self.status_buttons(cx).iter().position(|s| *s == which) else { return false };
-        rf_win::dock::layout::Rect::from_xywh(first + i as i32 * step, glass.top + (glass.height() - button) / 2, button, button).contains(cursor.0, cursor.1)
+        let buttons = self.status_buttons(cx);
+        let Some(i) = buttons.iter().position(|s| *s == which) else { return false };
+        let unit = super::host::side_unit_on(self.mon, cx).unwrap_or(1.0);
+        let extra = |s: Status| if !vertical && s == Status::Battery && battery_wide(cx) { rf_win::dock::layout::px(plan::BATTERY_LEVEL_EXTRA, unit) } else { 0 };
+        let mut x = first;
+        for b in buttons.iter().take(i) {
+            x += step + extra(*b);
+        }
+        let w = button + extra(which);
+        rf_win::dock::layout::Rect::from_xywh(x, glass.top + (glass.height() - button) / 2, w, button).contains(cursor.0, cursor.1)
     }
 
     /// The left button went down on one of the island's own buttons: the pointer is looked at until it is up again.
@@ -424,7 +433,9 @@ impl RightIsland {
             return 2.0 * plan::SIDE_PAD + status + plan::CLOCK_H + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         if self.mon.is_home() {
-            plan::right_width_for(&self.lines, self.status_buttons(cx).len()) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            let btns = self.status_buttons(cx);
+            let bat_extra = if btns.contains(&Status::Battery) && battery_wide(cx) { plan::BATTERY_LEVEL_EXTRA } else { 0.0 };
+            plan::right_width_for(&self.lines, btns.len()) + bat_extra + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
@@ -713,9 +724,14 @@ fn icon_button(id: &'static str, icon: L, pal: Palette, k: f32) -> impl IntoElem
         .child(Icon::new(icon).size(px(STATUS_GLYPH * k)).text_color(pal.text().hsla()))
 }
 
-/// The battery button: its symbol alone, or (`dock_battery_level`) a smaller symbol over the percentage, both coloured when the
-/// battery charges or runs low (see `cc_model::battery_tone`). The same 32 px square either way, so the island keeps its width.
-fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
+fn battery_wide(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_level)
+        && cx.try_global::<super::sysstate::SysState>().is_some_and(|s| s.battery.percent.is_some())
+}
+
+/// The battery button: its symbol alone, or (`dock_battery_level`) its symbol beside the percentage, both coloured when the
+/// battery charges or runs low (see `cc_model::battery_tone`).
+fn battery_button(cx: &App, pal: Palette, k: f32, vertical: bool) -> gpui::AnyElement {
     let icon = super::sysstate::battery_icon(cx);
     let level = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_battery_level);
     let snap = cx.try_global::<super::sysstate::SysState>().map(|s| s.battery);
@@ -727,21 +743,34 @@ fn battery_button(cx: &App, pal: Palette, k: f32) -> gpui::AnyElement {
         super::cc_model::BatteryTone::Critical => gpui::rgb(0xf0504a).into(),
     };
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
-    let mut b = div()
-        .id("dock-battery")
-        .size(px(plan::BUTTON * k))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
+    let mut b = if vertical {
+        div()
+            .id("dock-battery")
+            .size(px(plan::BUTTON * k))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+    } else {
+        let w = if snap.percent.is_some() { plan::BUTTON + plan::BATTERY_LEVEL_EXTRA } else { plan::BUTTON };
+        h_flex()
+            .id("dock-battery")
+            .w(px(w * k))
+            .h(px(plan::BUTTON * k))
+            .gap(px(3. * k))
+            .items_center()
+            .justify_center()
+    };
+    b = b
         .rounded(px(8. * k))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(Icon::new(icon).size(px(14. * k)).text_color(color));
+        .child(Icon::new(icon).size(px((if vertical { 14. } else { 16. }) * k)).text_color(color));
     if let Some(p) = snap.percent {
+        let (ts, lh) = if vertical { (9.0, 10.0) } else { (12.0, 14.0) };
         b = b.child(
-            div().text_size(px(9. * k)).line_height(px(10. * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(format!("{p}%"))),
+            div().text_size(px(ts * k)).line_height(px(lh * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(format!("{p}%"))),
         );
     }
     b.into_any_element()
@@ -1066,7 +1095,7 @@ impl Render for RightIsland {
                     Status::ImeMode => lang_button("dock-ime-mode", &self.lang.ime, pal, k),
                     Status::Network => icon_button("dock-network", network_icon, pal, k).into_any_element(),
                     Status::Volume => icon_button("dock-volume", volume_icon, pal, k).into_any_element(),
-                    Status::Battery => battery_button(cx, pal, k),
+                    Status::Battery => battery_button(cx, pal, k, vertical),
                 };
                 row = row.child(
                     div()
