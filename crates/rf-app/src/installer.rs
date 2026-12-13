@@ -405,46 +405,51 @@ fn no_window_cmd(program: &str) -> std::process::Command {
     cmd
 }
 
-fn check_custom_git(repo: &Path, script: &Path, download: bool, quiet: bool) {
+const CUSTOM_RELEASES_API: &str = "https://api.github.com/repos/parsa2848d1386-arch/rustyfiles/releases/latest";
+
+fn check_custom_git(_repo: &Path, script: &Path, download: bool, quiet: bool) {
     if !quiet {
         set(State::Checking);
     }
-    let fetch = no_window_cmd("git")
-        .args(["-C", &repo.to_string_lossy(), "-c", "http.version=HTTP/1.1", "fetch", "--depth", "50", "origin", "main"])
-        .output();
-    match fetch {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            set(State::Failed(if err.is_empty() { "git fetch failed".into() } else { err }));
-            return;
-        }
+    let state_file = script.parent().map(|d| d.join("installed-tag.txt"));
+    let installed_tag = state_file
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let agent = ureq::Agent::new_with_defaults();
+    let resp = agent
+        .get(CUSTOM_RELEASES_API)
+        .header("User-Agent", "rustyfiles-custom-updater")
+        .call();
+    let body = match resp {
+        Ok(mut r) => match r.body_mut().read_to_string() {
+            Ok(s) => s,
+            Err(e) => {
+                set(State::Failed(format!("Failed reading release info: {e}")));
+                return;
+            }
+        },
         Err(e) => {
-            set(State::Failed(e.to_string()));
-            return;
-        }
-    }
-    let count_out = no_window_cmd("git")
-        .args(["-C", &repo.to_string_lossy(), "rev-list", "HEAD..origin/main", "--count"])
-        .output();
-    let count: usize = match count_out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            set(State::Failed(if err.is_empty() { "git rev-list failed".into() } else { err }));
-            return;
-        }
-        Err(e) => {
-            set(State::Failed(e.to_string()));
+            set(State::Failed(format!("GitHub release check failed: {e}")));
             return;
         }
     };
-    if count == 0 {
+    let tag = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("tag_name").and_then(|t| t.as_str()).map(str::to_string))
+        .unwrap_or_default();
+    if tag.is_empty() {
+        set(State::Failed("No published GitHub release found yet".into()));
+        return;
+    }
+    if installed_tag == tag {
         set(State::UpToDate);
     } else if download {
         run_custom_update(script);
     } else {
-        set(State::Available(format!("GitHub (+{count} commits)")));
+        set(State::Available(tag));
     }
 }
 
@@ -452,7 +457,7 @@ fn run_custom_update(script: &Path) {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
     CUSTOM_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
-    set_custom_stage("Checking GitHub…");
+    set_custom_stage("Checking latest release…");
     set(State::Downloading("GitHub".into(), 10));
     let mut child = match no_window_cmd("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script.to_string_lossy()])
@@ -474,24 +479,16 @@ fn run_custom_update(script: &Path) {
             let trimmed = line.trim();
             match trimmed {
                 "STAGE:fetch" => {
-                    set_custom_stage("Checking GitHub…");
+                    set_custom_stage("Checking latest release…");
                     set(State::Downloading("GitHub".into(), 15));
                 }
-                "STAGE:merge" => {
-                    set_custom_stage("Merging updates…");
-                    set(State::Downloading("GitHub".into(), 30));
-                }
-                "STAGE:build" => {
-                    set_custom_stage("Building RustyFiles…");
-                    set(State::Downloading("GitHub".into(), 55));
-                }
-                "STAGE:build_helpers" => {
-                    set_custom_stage("Building helper tools…");
-                    set(State::Downloading("GitHub".into(), 80));
+                "STAGE:download" => {
+                    set_custom_stage("Downloading from GitHub Releases…");
+                    set(State::Downloading("GitHub".into(), 50));
                 }
                 "STAGE:deploy" => {
                     set_custom_stage("Installing & restarting…");
-                    set(State::Downloading("GitHub".into(), 95));
+                    set(State::Downloading("GitHub".into(), 90));
                 }
                 "" => {}
                 other => last_line = other.to_string(),

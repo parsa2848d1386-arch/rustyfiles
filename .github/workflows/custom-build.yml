@@ -1,0 +1,137 @@
+name: Custom RustyFiles Build
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - custom
+    paths-ignore:
+      - 'README.md'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-rustyfiles-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@v4
+        with:
+          ref: custom
+          fetch-depth: 0
+
+      - name: Sync with upstream (gelenmedya/rustyfiles)
+        id: sync
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if (!(git remote | Select-String -Quiet "^upstream$")) {
+            git remote add upstream https://github.com/gelenmedya/rustyfiles.git
+          }
+          git fetch upstream main
+
+          $prevHead = (git rev-parse HEAD).Trim()
+          $ahead = [int](git rev-list "HEAD..upstream/main" --count).Trim()
+          $hasRelease = $false
+          try {
+            $relJson = gh release view --json tagName 2>$null
+            if ($LASTEXITCODE -eq 0 -and $relJson) { $hasRelease = $true }
+          } catch {}
+
+          $merged = $false
+          if ($ahead -gt 0) {
+            Write-Host "Merging $ahead new commit(s) from upstream/main with -X theirs..."
+            git merge --no-edit -X theirs upstream/main
+            if ($LASTEXITCODE -ne 0) {
+              git merge --abort 2>$null
+              throw "Upstream merge failed."
+            }
+            $merged = $true
+          }
+
+          $shouldBuild = ($merged -or -not $hasRelease -or "${{ github.event_name }}" -eq "workflow_dispatch" -or "${{ github.event_name }}" -eq "push")
+          if (-not $shouldBuild) {
+            Write-Host "No upstream updates and release already exists; skipping build."
+            "should_build=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $buildElevate = -not $hasRelease
+          $buildShellguard = -not $hasRelease
+          if ($merged) {
+            $changed = git diff --name-only "$prevHead" HEAD
+            if ($changed -match "^crates/rf-elevate/") { $buildElevate = $true }
+            if ($changed -match "^crates/rf-shellguard/") { $buildShellguard = $true }
+          }
+
+          $sha = (git rev-parse --short HEAD).Trim()
+          "should_build=true" >> $env:GITHUB_OUTPUT
+          "merged=$($merged.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "build_elevate=$($buildElevate.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "build_shellguard=$($buildShellguard.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "short_sha=$sha" >> $env:GITHUB_OUTPUT
+          "tag=custom-$sha" >> $env:GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Push merged custom branch
+        if: steps.sync.outputs.merged == 'true'
+        shell: pwsh
+        run: |
+          git push origin custom
+
+      - name: Install Rust stable
+        if: steps.sync.outputs.should_build == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        if: steps.sync.outputs.should_build == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build rustyfiles.exe
+        if: steps.sync.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          cargo build --release -p rf-app --bin rustyfiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build helper binaries if changed
+        if: steps.sync.outputs.should_build == 'true' && (steps.sync.outputs.build_elevate == 'true' || steps.sync.outputs.build_shellguard == 'true')
+        shell: pwsh
+        run: |
+          $argsList = @("build", "--release")
+          if ("${{ steps.sync.outputs.build_elevate }}" -eq "true") { $argsList += @("-p", "rf-elevate") }
+          if ("${{ steps.sync.outputs.build_shellguard }}" -eq "true") { $argsList += @("-p", "rf-shellguard") }
+          & cargo @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish GitHub Release
+        if: steps.sync.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.sync.outputs.tag }}"
+          $sha = "${{ steps.sync.outputs.short_sha }}"
+          $assets = @("target/release/rustyfiles.exe")
+          if ((Test-Path "target/release/rustyfiles-elevated.exe") -and ("${{ steps.sync.outputs.build_elevate }}" -eq "true")) {
+            $assets += "target/release/rustyfiles-elevated.exe"
+          }
+          if ((Test-Path "target/release/rustyfiles-shellguard.exe") -and ("${{ steps.sync.outputs.build_shellguard }}" -eq "true")) {
+            $assets += "target/release/rustyfiles-shellguard.exe"
+          }
+
+          $notes = "Custom RustyFiles build from commit $sha (merged with upstream/main using -X theirs).`nIncludes: Persian/Shamsi RTL calendar, nearby Bluetooth scanning, Wi-Fi refresh/COM fix, battery percentage beside icon, and About updater."
+          gh release delete $tag --yes 2>$null
+          gh release create $tag @assets --title "RustyFiles Custom ($sha)" --notes $notes --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
