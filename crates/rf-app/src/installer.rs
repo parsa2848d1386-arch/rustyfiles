@@ -358,6 +358,10 @@ pub fn newer_than_waiting(target: &str, waiting: &str) -> bool {
     }
 }
 
+static CUSTOM_PID: Mutex<Option<u32>> = Mutex::new(None);
+static CUSTOM_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CUSTOM_STAGE: Mutex<Option<String>> = Mutex::new(None);
+
 fn custom_updater_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let repo = std::path::PathBuf::from(r"C:\Users\DELL\.gemini\antigravity\scratch\rustyfiles");
     let script = std::path::PathBuf::from(r"C:\Users\DELL\.gemini\antigravity\scratch\rustyfiles-updater\update-rustyfiles.ps1");
@@ -366,6 +370,32 @@ fn custom_updater_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
 
 pub fn is_custom_git() -> bool {
     custom_updater_paths().is_some()
+}
+
+pub fn custom_stage() -> Option<String> {
+    CUSTOM_STAGE.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn set_custom_stage(msg: impl Into<String>) {
+    *CUSTOM_STAGE.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.into());
+}
+
+fn clear_custom_stage() {
+    *CUSTOM_STAGE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+pub fn cancel_custom_update() {
+    CUSTOM_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(pid) = CUSTOM_PID.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let _ = no_window_cmd("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
+    }
+    if let Some((_, script)) = custom_updater_paths()
+        && let Some(dir) = script.parent()
+    {
+        let _ = std::fs::remove_file(dir.join("update.lock"));
+    }
+    clear_custom_stage();
+    set(State::Idle);
 }
 
 fn no_window_cmd(program: &str) -> std::process::Command {
@@ -419,16 +449,65 @@ fn check_custom_git(repo: &Path, script: &Path, download: bool, quiet: bool) {
 }
 
 fn run_custom_update(script: &Path) {
-    set(State::Downloading("GitHub".into(), 35));
-    let out = no_window_cmd("powershell.exe")
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    CUSTOM_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
+    set_custom_stage("Checking GitHub…");
+    set(State::Downloading("GitHub".into(), 10));
+    let mut child = match no_window_cmd("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script.to_string_lossy()])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => set(State::UpToDate),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stdout).lines().chain(String::from_utf8_lossy(&o.stderr).lines()).last().unwrap_or("Update failed").trim().to_string();
-            set(State::Failed(if err.is_empty() { "Update failed".into() } else { err }));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            clear_custom_stage();
+            set(State::Failed(e.to_string()));
+            return;
         }
+    };
+    *CUSTOM_PID.lock().unwrap_or_else(|p| p.into_inner()) = Some(child.id());
+    let mut last_line = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            match trimmed {
+                "STAGE:fetch" => {
+                    set_custom_stage("Checking GitHub…");
+                    set(State::Downloading("GitHub".into(), 15));
+                }
+                "STAGE:merge" => {
+                    set_custom_stage("Merging updates…");
+                    set(State::Downloading("GitHub".into(), 30));
+                }
+                "STAGE:build" => {
+                    set_custom_stage("Building RustyFiles…");
+                    set(State::Downloading("GitHub".into(), 55));
+                }
+                "STAGE:build_helpers" => {
+                    set_custom_stage("Building helper tools…");
+                    set(State::Downloading("GitHub".into(), 80));
+                }
+                "STAGE:deploy" => {
+                    set_custom_stage("Installing & restarting…");
+                    set(State::Downloading("GitHub".into(), 95));
+                }
+                "" => {}
+                other => last_line = other.to_string(),
+            }
+        }
+    }
+    let status = child.wait();
+    *CUSTOM_PID.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    clear_custom_stage();
+    if CUSTOM_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+        set(State::Idle);
+        return;
+    }
+    match status {
+        Ok(s) if s.success() => set(State::UpToDate),
+        Ok(_) => set(State::Failed(if last_line.is_empty() { "Update failed".into() } else { last_line })),
         Err(e) => set(State::Failed(e.to_string())),
     }
 }

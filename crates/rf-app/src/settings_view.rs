@@ -5765,7 +5765,7 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
         State::Downloading(v, pct) => {
             if crate::installer::is_custom_git() {
-                "Updating & building from GitHub…".to_string()
+                crate::installer::custom_stage().unwrap_or_else(|| "Updating from GitHub…".to_string())
             } else {
                 format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32))
             }
@@ -5810,6 +5810,10 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 window.refresh();
             }))
             .into_any_element(),
+        State::Downloading(..) if crate::installer::is_custom_git() => button("upd-cancel", p, "Cancel", |window, _| {
+            std::thread::spawn(crate::installer::cancel_custom_update);
+            window.refresh();
+        }),
         State::Checking | State::Downloading(..) => div().into_any_element(),
         _ => button("upd-check", p, t!("Güncellemeleri denetle"), |window, cx| {
             check_updates_now(cx);
