@@ -41,6 +41,8 @@ pub struct OpState {
     cancel: Arc<AtomicBool>,
     /// Our copy engine waits while set (the shell engine ignores it).
     paused: Arc<AtomicBool>,
+    /// The worker waits for an answer: a name that exists, a file in use.
+    asking: Arc<AtomicBool>,
     started: Instant,
     /// A button on the finished operation (the folder organizer's "Geri al"), see [`set_result`].
     action: Option<ResultAction>,
@@ -97,6 +99,7 @@ impl OpState {
             phase: OpPhase::Running,
             cancel,
             paused,
+            asking: Default::default(),
             started: Instant::now(),
             action: None,
             live: false,
@@ -194,6 +197,8 @@ enum Ev {
     Ask(Vec<rf_win::fastcopy::Conflict>, crate::conflict_dialog::Reply),
     /// The work thread found items another program holds and waits for the "in use" window's answer (try again or not).
     InUse(Vec<std::path::PathBuf>, rf_win::fileops::Held, std::sync::mpsc::Sender<bool>),
+    /// The copy thread found too little room in the folder (bytes needed, bytes free) and waits for the reply.
+    NoRoom(std::path::PathBuf, u64, u64, std::sync::mpsc::Sender<rf_win::fileops::NoRoom>),
     /// The work is other than the card says (see `Tracker::retitle`).
     Title(String),
     Done(Result<bool, String>),
@@ -317,6 +322,11 @@ impl Ops {
     /// by progress reports (a disk that stops answering sends none).
     fn wants_tick(&self) -> bool {
         self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed))
+    }
+
+    /// Something runs that waits neither for Resume nor for an answer: the PC is kept awake for it.
+    fn works(&self) -> bool {
+        self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed) && !o.asking.load(Ordering::Relaxed))
     }
 
     /// An operation ended. When it was the last one of a run long enough to be noticed, the ring
@@ -568,21 +578,33 @@ const TICK_MS: u64 = 1000;
 /// out from the clock each time a window draws, and a window draws on progress reports: when a
 /// disk or a share stops answering no report comes, and without this the last "45 MB/sn · ~12 sn"
 /// would stay on screen. Stops by itself once nothing runs (nothing wakes anything when idle).
+/// Keeps the PC awake too while something works: Windows does not count disk work as activity.
 fn keep_ticking(cx: &mut App, ops: &Entity<Ops>) {
     let ops = ops.clone();
     cx.spawn(async move |cx| {
+        let mut awake = None;
         loop {
             cx.background_executor().timer(Duration::from_millis(TICK_MS)).await;
-            let go = ops.update(cx, |o, cx| {
+            let (go, works) = ops.update(cx, |o, cx| {
                 if o.running() == 0 {
                     o.ticking = false;
-                    return false;
+                    return (false, false);
                 }
                 if o.wants_tick() {
                     cx.notify();
                 }
-                true
+                (true, o.works())
             });
+            if !works {
+                awake = None;
+            } else if awake.is_none() {
+                let held = cx.update(|cx| cx.prevent_idle_sleep("A file operation is running")).await;
+                if let Err(e) = &held {
+                    log::warn!("the PC is not kept awake: {e:#}");
+                }
+                // (a refusal is kept as well: asked once, not every second)
+                awake = Some(held);
+            }
             if !go {
                 break;
             }
@@ -624,6 +646,7 @@ pub fn start_with_id(
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return 0 };
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
+    let asking = Arc::new(AtomicBool::new(false));
     let bytes = Arc::new(ByteProgress::default());
     // questions about the operation go to the window it was started from
     let origin = cx.active_window();
@@ -632,7 +655,9 @@ pub fn start_with_id(
         let id = ops.next;
         ops.next += 1;
         ops.drop_old(cx);
-        ops.ops.push(OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone()));
+        let mut op = OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone());
+        op.asking = asking.clone();
+        ops.ops.push(op);
         let tick = ops.began();
         // ring pictures an earlier colour left behind are given back to the toolkit now and then (see `transfer_view::release_retired`)
         crate::transfer_view::release_retired(cx);
@@ -663,17 +688,21 @@ pub fn start_with_id(
     tracker.paused = paused;
     tracker.bytes = bytes;
     let atx = tx.clone();
+    let waits = asking.clone();
     tracker.ask = Some(Box::new(move |list| {
         let (rtx, rrx) = std::sync::mpsc::channel();
         atx.unbounded_send(Ev::Ask(list.to_vec(), rtx)).ok()?;
+        waits.store(true, Ordering::Relaxed);
         // no reply (the dialog went away) or the operation cancelled meanwhile = cancel
-        loop {
+        let answer = loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
-                Ok(answer) => return answer,
+                Ok(answer) => break answer,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !asking_cancel.load(Ordering::Relaxed) => {}
-                Err(_) => return None,
+                Err(_) => break None,
             }
-        }
+        };
+        waits.store(false, Ordering::Relaxed);
+        answer
     }));
     let htx = tx.clone();
     let held_cancel = tracker.cancel.clone();
@@ -682,12 +711,31 @@ pub fn start_with_id(
         if htx.unbounded_send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
             return false;
         }
+        asking.store(true, Ordering::Relaxed);
         // no reply (the window went away) or the operation cancelled meanwhile = do not try again
-        loop {
+        let again = loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
-                Ok(again) => return again,
+                Ok(again) => break again,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !held_cancel.load(Ordering::Relaxed) => {}
-                Err(_) => return false,
+                Err(_) => break false,
+            }
+        };
+        asking.store(false, Ordering::Relaxed);
+        again
+    }));
+    let rtx = tx.clone();
+    let room_cancel = tracker.cancel.clone();
+    tracker.no_room = Some(Box::new(move |folder, need, free| {
+        use rf_win::fileops::NoRoom;
+        let (atx, arx) = std::sync::mpsc::channel();
+        if rtx.unbounded_send(Ev::NoRoom(folder.to_path_buf(), need, free, atx)).is_err() {
+            return NoRoom::Cancel;
+        }
+        loop {
+            match arx.recv_timeout(Duration::from_millis(200)) {
+                Ok(answer) => return answer,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !room_cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return NoRoom::Cancel,
             }
         }
     }));
@@ -717,6 +765,7 @@ pub fn start_with_id(
             let mut finished = false;
             let mut asks = Vec::new();
             let mut helds = Vec::new();
+            let mut full = Vec::new();
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     for e in evs {
@@ -732,6 +781,10 @@ pub fn start_with_id(
                             Ev::InUse(items, held, reply) => {
                                 op.current = Some(t!("Kullanımda").to_string());
                                 helds.push((items, held, reply));
+                            }
+                            Ev::NoRoom(folder, need, free, reply) => {
+                                op.current = Some(t!("Yeterli yer yok").to_string());
+                                full.push((folder, need, free, reply));
                             }
                             Ev::Progress(t, d, cur) => {
                                 if t > 0 {
@@ -790,6 +843,14 @@ pub fn start_with_id(
                 cx.spawn(async move |cx| {
                     let again = crate::ops::settle_in_use(items, why, true, w, cx).await;
                     let _ = reply.send(again);
+                })
+                .detach();
+            }
+            for (folder, need, free, reply) in full {
+                // (no window to ask in: the dropped reply cancels)
+                let Some(w) = cx.update(|cx| origin.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else { continue };
+                cx.spawn(async move |cx| {
+                    let _ = reply.send(crate::ops::ask_no_room(folder, need, free, w, cx).await);
                 })
                 .detach();
             }
@@ -1150,10 +1211,11 @@ fn transfer_now(
         let pairs = t.results.lock().unwrap().clone();
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (_, dst) in &pairs {
             if let Some(first) = dst.strip_prefix(&top).ok().and_then(|rel| rel.components().next()) {
                 let p = top.join(first);
-                if !tops.contains(&p) {
+                if seen.insert(p.clone()) {
                     tops.push(p);
                 }
             }
@@ -1452,6 +1514,20 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
     .detach();
 }
 
+/// Asks for a folder (Windows' folder dialog) and moves the items there.
+pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
+    let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+    let title = t!("Klasöre taşı").to_string();
+    rf_win::sta::run(move |owner| {
+        let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Some(dest)) = rx.await else { return };
+        cx.update(|cx| transfer(cx, Transfer::Move, sources, dest));
+    })
+    .detach();
+}
+
 /// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
 fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
     let Some(archive) = rest.pop() else { return };
@@ -1491,18 +1567,6 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     let work = move |t: Arc<Tracker>| {
         let opts = crate::archive_view::options(&archive);
         let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let smart = |into: &std::path::Path| match rf_archive::list_with(&archive, &opts) {
-            Ok(entries) => {
-                let (d, r) = rf_archive::smart_dest(&archive, into, &entries);
-                let r = (r != parent).then_some(r);
-                (d, r)
-            }
-            // (a wrong password and the like: the extraction below reports it)
-            Err(_) => {
-                let d = rf_archive::named_dir(&archive, into);
-                (d.clone(), Some(d))
-            }
-        };
         let (dest, result) = match &to {
             ExtractTo::Here => (parent.clone(), None),
             ExtractTo::Named => {
@@ -1510,8 +1574,9 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
                 (d.clone(), Some(d))
             }
             ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
-            ExtractTo::Smart => smart(&parent),
-            ExtractTo::SmartInto(d) => smart(d),
+            // (the folder that holds the result is known once it is out: rf_archive::extract_smart_with)
+            ExtractTo::Smart => (parent.clone(), None),
+            ExtractTo::SmartInto(d) => (d.clone(), None),
         };
         // (the folder the result goes into: the archive's own, or the one picked; a folder made there is under it)
         noted.note_made(&[match &to {
@@ -1520,8 +1585,15 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }]);
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+        let stop = || cancel.load(Ordering::Relaxed);
+        let res = match &to {
+            ExtractTo::Smart | ExtractTo::SmartInto(_) => {
+                rf_archive::extract_smart_with(&archive, &dest, &opts, &mut prog, &stop).map(|(_, r)| (r != parent).then_some(r))
+            }
+            _ => rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &stop).map(|_| result),
+        };
+        match res {
+            Ok(result) => {
                 *made2.lock() = result;
                 Ok(true)
             }
@@ -1857,6 +1929,7 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, rec
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
+        crate::disk_usage::forget_deleted(cx, deleted.clone());
         // what was deleted leaves the tags (only what is really gone: a part that failed keeps its tags)
         crate::tags::forget_deleted(cx, deleted);
         if !permanent {
@@ -2572,6 +2645,25 @@ mod tests {
         o.ops[0].paused.store(false, Ordering::Relaxed);
         o.ops[0].phase = OpPhase::Done;
         assert!(!o.wants_tick());
+    }
+
+    #[test]
+    fn the_pc_is_kept_awake_only_for_work_that_waits_for_nobody() {
+        let mut o = Ops::blank();
+        assert!(!o.works(), "nothing runs");
+        o.ops = vec![op(1, "a", OpPhase::Running, 0, 1), op(2, "b", OpPhase::Done, 1, 1)];
+        assert!(o.works());
+        o.ops[0].paused.store(true, Ordering::Relaxed);
+        assert!(!o.works(), "paused");
+        o.ops[0].paused.store(false, Ordering::Relaxed);
+        o.ops[0].asking.store(true, Ordering::Relaxed);
+        assert!(!o.works(), "a question is open");
+        o.ops[1].phase = OpPhase::Running;
+        assert!(o.works(), "the other one goes on");
+        o.ops[0].asking.store(false, Ordering::Relaxed);
+        o.ops[0].phase = OpPhase::Failed("x".into());
+        o.ops[1].phase = OpPhase::Cancelled;
+        assert!(!o.works());
     }
 
     #[test]

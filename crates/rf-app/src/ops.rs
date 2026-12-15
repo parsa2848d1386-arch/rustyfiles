@@ -70,7 +70,7 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
 /// name is typed in the box that follows. The window has to be brought back to the front for all three, or the box opens
 /// in an inactive window with no selection and no caret.
 fn classic_outcome_opens_rename(outcome: &MenuOutcome) -> bool {
-    matches!(outcome, MenuOutcome::Rename | MenuOutcome::Custom(MENU_NEW_FOLDER | MENU_NEW_TEXT))
+    matches!(outcome, MenuOutcome::Rename | MenuOutcome::NewFolder | MenuOutcome::Custom(MENU_NEW_FOLDER | MENU_NEW_TEXT))
 }
 
 /// Our "in use" window, for `path` that another program holds (the shell showed its own "File In Use" / "Folder In Use"): it names
@@ -139,6 +139,26 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
             return true;
         }
         force = true;
+    }
+}
+
+/// The question before a copy into `folder` that does not fit on its disk.
+pub(crate) async fn ask_no_room(folder: PathBuf, need: u64, free: u64, handle: AnyWindowHandle, cx: &mut AsyncApp) -> fileops::NoRoom {
+    use crate::prompt::{Kind, Rich};
+    use fileops::NoRoom;
+    use gpui_kit::assets::IconName as L;
+    let disk = folder.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
+    let place = folder.parent().map(|d| SharedString::from(d.display().to_string()));
+    let title = t!("{disk} üzerinde yeterli yer yok").replace("{disk}", &disk);
+    let msg = t!("{need} gerekiyor, {free} boş.").replace("{need}", &rf_core::format::size(need)).replace("{free}", &rf_core::format::size(free));
+    let rich = Rich { symbol: L::HardDrive, item: (L::Folder, name.into(), place), list: None };
+    let labels = vec![(t!("Yeniden dene").into(), Kind::Primary), (t!("Yine de devam et").into(), Kind::Normal), (t!("İptal").into(), Kind::Normal)];
+    let Ok(rx) = handle.update(cx, |_, window, cx| crate::prompt::pick_rich(title, msg, Some(rich), labels, window, cx)) else { return NoRoom::Cancel };
+    match rx.await {
+        Ok(0) => NoRoom::Retry,
+        Ok(1) => NoRoom::Anyway,
+        _ => NoRoom::Cancel,
     }
 }
 
@@ -804,7 +824,10 @@ impl FolderView {
             self.delete_in_shell(window, cx);
             return;
         }
-        let paths = self.selection_paths();
+        let paths = match (self.location(), self.analysis()) {
+            (rf_core::Location::DiskUsage(_), Some(dv)) => dv.read(cx).selected_path().into_iter().collect(),
+            _ => self.selection_paths(),
+        };
         self.delete_paths(paths, permanent, window, cx);
     }
 
@@ -852,8 +875,11 @@ impl FolderView {
         }
         // A WSL drive or a network share has no Recycle Bin: Delete there is a permanent delete, asked with our own question (Windows'
         // engine would ask its own "permanently delete?" instead: two different dialogs for the same thing, Discord 2026-11-23)
-        let permanent = permanent || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
-        let ask = match cx.global::<crate::settings::Settings>().confirm_delete {
+        // An item named like a device (`nul`: `rf_win::fileops::device_named`) has no way into the Recycle Bin either, and was not
+        // deleted at all. It is deleted for good, and always asked, saying why: the user pressed Delete, not Shift+Delete.
+        let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
+        let permanent = permanent || device || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
+        let ask = device || match cx.global::<crate::settings::Settings>().confirm_delete {
             DeletePref::Always => true,
             DeletePref::PermanentOnly => permanent,
             DeletePref::Never => false,
@@ -872,6 +898,7 @@ impl FolderView {
         } else {
             (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
         };
+        let msg = if device { format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.")) } else { msg };
         crate::prompt::show(
             title,
             Some(msg),
@@ -1468,7 +1495,7 @@ impl FolderView {
                     cx.notify();
                 }
                 MenuOutcome::OpenLocation(target) => v.show_location(&target, cx),
-                MenuOutcome::Custom(MENU_NEW_FOLDER) => v.create_new_here(true, cx),
+                MenuOutcome::Custom(MENU_NEW_FOLDER) | MenuOutcome::NewFolder => v.create_new_here(true, cx),
                 MenuOutcome::Custom(MENU_NEW_TEXT) => v.create_new_here(false, cx),
                 MenuOutcome::Custom(MENU_COPY_PATH) => v.copy_path(cx),
                 MenuOutcome::Custom(MENU_COPY_NAME) if background => copy_folder_name(&paste_dir_ui, cx),
@@ -1655,7 +1682,14 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     #[cfg(not(windows))]
     let ui_thread = 0u32;
     rf_win::dnd::drag_asked();
-    let handle = std::thread::spawn(move || crate::archive_view::extract_items(&items, &|| false, &mut |_| {}));
+    let handle = std::thread::spawn(move || {
+        let copies = crate::archive_view::extract_items(&items, &|| false, &mut |_| {});
+        // (so a drop of the copies back into the folder they came from is known: see `workspace::drop_files_then`)
+        if let Ok(c) = &copies {
+            crate::archive_view::note_dragged(&items, c);
+        }
+        copies
+    });
     rf_win::sta::run_drag(move |owner| {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, handle) {
             log::warn!("drag: {e:#}");
@@ -2015,6 +2049,7 @@ mod tests {
         use rf_win::ctxmenu::MenuOutcome;
         assert!(classic_outcome_opens_rename(&MenuOutcome::Rename));
         assert!(classic_outcome_opens_rename(&MenuOutcome::Custom(MENU_NEW_FOLDER)));
+        assert!(classic_outcome_opens_rename(&MenuOutcome::NewFolder));
         assert!(classic_outcome_opens_rename(&MenuOutcome::Custom(MENU_NEW_TEXT)));
         assert!(!classic_outcome_opens_rename(&MenuOutcome::Custom(MENU_PASTE)));
         assert!(!classic_outcome_opens_rename(&MenuOutcome::Custom(MENU_TERMINAL)));

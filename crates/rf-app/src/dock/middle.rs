@@ -52,8 +52,9 @@ use crate::settings::Settings;
 use crate::t;
 
 /// How far the icons' bottom edge is above the island's bottom edge (logical px): every icon, grown or not, stands on this line, so
-/// the running marks below them do not move.
-const BASELINE: f32 = 12.0;
+/// the running marks below them do not move. Half of what the island leaves around a resting icon, so the icon sits in its middle
+/// (it was 12, two px low: 16 above, 12 below; Discord, 2026-12-15, a designer's measure of "14 px over, 10 px under").
+const BASELINE: f32 = (rf_win::dock::layout::MIDDLE_HEIGHT - ICON_REST) / 2.0;
 /// The room an app's name takes under its icon when the names are on (`Settings::dock_labels`): the icons stand this much higher.
 const LABEL_H: f32 = 13.0;
 /// The running mark's distance below the icons.
@@ -158,8 +159,9 @@ pub struct MiddleIsland {
     /// Counts the showings of a level: the timer that ends one ends only its own.
     vol_serial: u64,
     rest_items: Vec<(f32, f32)>,
-    /// What the minimize targets were last told for (see `tell_min_targets`): the glass's place and the unit; `None` asks for a telling.
-    min_told: Option<(i32, i32, i32, u32, bool)>,
+    /// What the minimize targets were last told for (see `tell_min_targets`): the glass's place, the unit and whether the dock is
+    /// away; `None` asks for a telling.
+    min_told: Option<(i32, i32, i32, u32, bool, bool)>,
     /// The glass and the icons' boxes as they were drawn last (dock units, the window's coordinates): what a right click is told
     /// "empty glass" or "an icon" by.
     last_glass: [f32; 4],
@@ -195,7 +197,7 @@ pub struct MiddleIsland {
     /// The apps with a badge on one of their windows (`rf_win::dock::badges`), each with its pictures.
     badges: Vec<BadgePics>,
     /// With the pinned apps that are not running in the left island (`Settings::dock_pins_left`): those apps, with their icon's key and
-    /// sources. The home dock's island holds them and loads their pictures; the left island draws them (`left.rs`).
+    /// sources. This dock's middle island holds them and loads their pictures; its left island draws them (`left.rs`).
     left_pins: Vec<(rf_win::dock::DockApp, String, Vec<IconSource>)>,
 }
 
@@ -391,8 +393,9 @@ impl MiddleIsland {
             let hidden = model::HiddenPlaces { recycle_bin: s.dock_hide_recycle_bin, downloads: s.dock_hide_downloads };
             items = model::shape(items, hidden, &s.dock_ignored_apps, s.dock_running_divider, s.dock_show_task_manager);
         }
-        // the pinned apps that are not running go to the left island when the setting says so (the home dock's only)
-        let left = if self.mon.is_home() && cx.try_global::<Settings>().is_some_and(|s| s.dock_pins_left) { take_idle_pins(&mut items) } else { Vec::new() };
+        // the pinned apps that are not running go to the left island when the setting says so, on every dock (issue 3072: the other
+        // docks kept them in the middle island, so the setting worked on the main monitor only)
+        let left = if cx.try_global::<Settings>().is_some_and(|s| s.dock_pins_left) { take_idle_pins(&mut items) } else { Vec::new() };
         model::drop_lone_separator(&mut items);
         self.set_left_pins(left, cx);
         let wanting = wanting_attention(&items);
@@ -474,6 +477,13 @@ impl MiddleIsland {
     pub fn size_changed(&mut self, cx: &mut Context<Self>) {
         self.load_icons(cx);
         cx.notify();
+    }
+
+    /// The dock came back up or went away (auto-hide or a full-screen program): the minimize targets follow at once, without waiting
+    /// for a frame the hidden island may never draw (issue 2759).
+    pub fn visibility_changed(&mut self, cx: &mut Context<Self>) {
+        self.min_told = None;
+        self.tell_min_targets(0.0, &rf_win::dock::thin::Squeeze::at(0.0), false, cx);
     }
 
     /// Lets go of the icons of apps that are not in the dock any more once there are many (a long session sees many apps come and go):
@@ -764,7 +774,10 @@ impl MiddleIsland {
 
     /// Tells the shell hook where each window of this island's apps goes when it is minimized: its app's icon at rest, on the screen
     /// (`rf_win::shellhost::shellhook::set_min_targets`: with no Explorer, Windows asks the shell for that place and animates the
-    /// window to it). Called on every frame, it does work only when the windows, the layout at rest or the glass's place changed.
+    /// window to it). While the dock itself is away (auto-hide tucked, or a full-screen program in front) the icon it would fly to is
+    /// not on screen, so the told place is empty: Windows drops the flight and fades the window there instead of flying it to a hidden
+    /// icon, which reads as the animation being forgotten once the dock has hidden (issue 2759, the shell-mode twin of #1332).
+    /// Called on every frame, it does work only when the windows, the layout at rest, the glass's place or that away state changed.
     fn tell_min_targets(&mut self, rest_width: f32, sq: &rf_win::dock::thin::Squeeze, compact: bool, cx: &App) {
         if compact && sq.grow > 0.0 && !sq.is_full() && self.min_told.is_some() {
             return;
@@ -774,7 +787,8 @@ impl MiddleIsland {
         glass = rf_win::dock::layout::edge_axes(glass, edge);
         let unit = host::env_on(self.mon, cx).unit();
         let thin = compact && sq.grow == 0.0;
-        let now = (glass.left, glass.top, glass.bottom, unit.to_bits(), thin);
+        let away = host::dock_away_on(self.mon, cx);
+        let now = (glass.left, glass.top, glass.bottom, unit.to_bits(), thin, away);
         if self.min_told == Some(now) {
             return;
         }
@@ -788,11 +802,19 @@ impl MiddleIsland {
             &self.rest_items
         };
         let mut targets = Vec::new();
-        for (item, &(x, w)) in self.items.iter().zip(spans) {
-            let DockItem::App(a) = item else { continue };
-            let (left, right) = min_target_span(glass.left, x, w, unit);
-            let r = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
-            targets.extend(a.windows.iter().map(|&h| (h, [r.left, r.top, r.right, r.bottom])));
+        if away {
+            // no icon to fly to is on screen: an empty rectangle makes Windows drop the flight (see `dock::attention`)
+            for item in &self.items {
+                let DockItem::App(a) = item else { continue };
+                targets.extend(a.windows.iter().map(|&h| (h, [0; 4])));
+            }
+        } else {
+            for (item, &(x, w)) in self.items.iter().zip(spans) {
+                let DockItem::App(a) = item else { continue };
+                let (left, right) = min_target_span(glass.left, x, w, unit);
+                let r = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::new(left, glass.top, right, glass.bottom), edge);
+                targets.extend(a.windows.iter().map(|&h| (h, [r.left, r.top, r.right, r.bottom])));
+            }
         }
         rf_win::shellhost::shellhook::set_min_targets(self.mon.0, targets);
     }
@@ -861,6 +883,10 @@ impl MiddleIsland {
         // (no preview opens over an icon in the hand)
         if self.drag.is_some() {
             return;
+        }
+        // (with "Highlight" the plate follows the pointer: the island is drawn again)
+        if cx.global::<Settings>().dock_magnify.highlights() {
+            cx.notify();
         }
         if on {
             self.hover_ix = Some(ix);
@@ -1444,6 +1470,8 @@ impl Render for MiddleIsland {
         // the palette follows the tone (what is behind the glass), the fill below it is the island's own while the glass is not running
         let (pal, fallback) = super::host::frame_palette(&self.glass, window);
         let strength = cx.global::<Settings>().dock_magnify.strength();
+        // "Highlight": the icons do not grow, the one under the pointer stands on a plate as on Windows' taskbar
+        let highlight = cx.global::<Settings>().dock_magnify.highlights();
         // (a file drag that ended or left the window without a drop on an icon: the magnification it held goes)
         if self.drag_over && !cx.has_active_drag() {
             self.drag_over = false;
@@ -1625,7 +1653,7 @@ impl Render for MiddleIsland {
         };
         let physical_glass = physical(glass_px);
         // the New Year's snow on the glass as it is drawn in this frame (seasonal.rs); none while the merged bar has taken the glass
-        let snow = (!empty && crate::seasonal::on(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(mon, cx))
+        let snow = (!empty && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(mon, cx))
             .then(|| crate::seasonal::snow_cap(Some(physical_glass.map(|v| v / env.scale)), rf_win::dock::layout::px(radius(), scale) as f32 / env.scale, pal.mix < 0.5));
         let parts = hit::parts(physical_glass, rf_win::dock::layout::px(radius(), scale) as f32, &boxes, (physical_w * scale).round() as i32, (physical_h * scale).round() as i32);
         host::set_middle_frame(mon, &self.glass, physical_glass, parts, cx);
@@ -1861,6 +1889,19 @@ impl Render for MiddleIsland {
                         let g = grow * w;
                         div().absolute().when(!vertical, |d| d.left(u(dx - g)).top(u(-up - g))).when(vertical, |d| d.top(u(dx - g)).left(u(-up - g))).w(u(w + 2.0 * g)).h(u(w + 2.0 * g)).opacity(opacity).child(picture).into_any_element()
                     };
+                    // the plate under the icon the pointer is on ("Highlight"): a little bigger than the icon, drawn first, under the picture.
+                    // It must stay on the glass: the window shows nothing outside its region (the glass and the icons' boxes, `hit`), so
+                    // across the dock it reaches no further than the glass does from the icon; on a thin dock that is little or nothing.
+                    let plate = (highlight && self.hover_ix == Some(ix) && self.drag.is_none()).then(|| {
+                        let (along, toward_edge, away) = highlight_pads(w, baseline, glass_h / k);
+                        let (pw, ph) = (w + 2.0 * along, w + away + toward_edge);
+                        div()
+                            .absolute()
+                            .when(!vertical, |d| d.left(u(-along)).top(u(-away)).w(u(pw)).h(u(ph)))
+                            .when(vertical, |d| d.top(u(-along)).left(u(-away)).h(u(pw)).w(u(ph)))
+                            .rounded(u(4.0))
+                            .bg(pal.hover_fill().hsla())
+                    });
                     div()
                         .id(("dock-item", ix))
                         .absolute()
@@ -1869,6 +1910,7 @@ impl Render for MiddleIsland {
                         .w(u(w))
                         .h(u(w))
                         .cursor_pointer()
+                        .children(plate)
                         .child(picture)
                         // The sound level over the picture, inside the icon's own box (the window's shape is cut around the icons: nothing
                         // may be drawn outside them): the symbol, the number and a thin bar, light on a dark plate in either theme.
@@ -2051,6 +2093,19 @@ impl Render for MiddleIsland {
     }
 }
 
+/// The "Highlight" plate's margins around an icon of side `w` (dock units): along the dock, toward the screen edge the dock stands at,
+/// and away from it. Windows' taskbar puts a 24 px icon on a 40 px plate, so the margin is about a third of the icon; along the dock it
+/// stops short of the next icon (`ICON_GAP` apart). The icon stands `baseline` above the glass's edge and the glass is `glass_h` high:
+/// across the dock the plate keeps `PLATE_INSET` inside the glass, as Windows' plate keeps inside the taskbar, and what would stand out
+/// of the glass would not be shown anyway (a thin dock leaves little room).
+fn highlight_pads(w: f32, baseline: f32, glass_h: f32) -> (f32, f32, f32) {
+    const PLATE_INSET: f32 = 2.0;
+    let along = (w * 0.33).clamp(4.0, rf_win::dock::layout::ICON_GAP * 0.8);
+    let below = (baseline - PLATE_INSET).max(0.0);
+    let above = (glass_h - baseline - w - PLATE_INSET).max(0.0);
+    (along, along.min(below), along.min(above))
+}
+
 /// The keys of the apps that have a window asking for attention.
 /// One app's badge as the dock draws it: the picture's side and the picture with its pixels repeated once, twice, ... (`images[k - 1]`,
 /// as many as `rf_win::dock::badges::repeated` keeps), so that each icon size finds one to draw without stretching it.
@@ -2067,7 +2122,7 @@ fn badge_images(p: &rf_win::trayhost::IconBitmap) -> Option<(u32, Vec<std::sync:
         let buf = image::RgbaImage::from_raw(b.width, b.height, b.bgra)?;
         Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
     };
-    let images: Vec<_> = (1..=rf_win::dock::badges::MAX_FACTOR).map_while(|k| rf_win::dock::badges::repeated(p, k).and_then(to_image)).collect();
+    let images: Vec<_> = (1..=rf_win::dock::badges::MAX_FACTOR).map_while(|k| rf_win::dock::badges::enlarged(p, k).and_then(to_image)).collect();
     (!images.is_empty()).then(|| (p.width.max(p.height), images))
 }
 
@@ -2126,6 +2181,19 @@ mod tests {
     use super::format_task_title;
     use super::nth_app;
     use super::take_idle_pins;
+
+    #[test]
+    fn the_highlight_plate_stays_on_the_glass() {
+        // a full dock: room all round, the plate has its whole margin, a third of the icon but short of the next icon (8)
+        assert_eq!(super::highlight_pads(48.0, 12.0, 72.0), (8.0, 8.0, 8.0));
+        // a small icon: about a third, at least 4 (Windows: a 24 px icon on a 40 px plate)
+        assert_eq!(super::highlight_pads(12.0, 12.0, 72.0), (4.0, 4.0, 4.0));
+        // a thin dock: the plate stops 2 units inside the glass, above and below; along the dock it keeps its margin
+        assert_eq!(super::highlight_pads(24.0, 6.0, 36.0), (7.92, 4.0, 4.0));
+        // an icon as high as the glass, standing on its edge: nothing across, the plate is the icon's own height
+        let (along, toward_edge, away) = super::highlight_pads(40.0, 0.0, 40.0);
+        assert!(along > 0.0 && toward_edge == 0.0 && away == 0.0);
+    }
 
     #[test]
     fn task_button_title_shows_window_title_and_app_name() {
@@ -2370,5 +2438,28 @@ mod tests {
         let over = grown_top - rf_win::dock::layout::MIDDLE_HEIGHT;
         assert!(over > 0.0 && over + 1.0 <= rf_win::dock::layout::HEADROOM, "the grown icon reaches {over} px over the glass; the headroom is {}", rf_win::dock::layout::HEADROOM);
         assert!(BASELINE - DOT_DROP - look::running_dot_size(true).1 >= 0.0, "the mark stays inside the island");
+    }
+
+    #[test]
+    fn a_resting_icon_sits_in_the_middle_of_the_island() {
+        let above = rf_win::dock::layout::MIDDLE_HEIGHT - BASELINE - ICON_REST;
+        assert_eq!(above, BASELINE, "as much room over the icon as under it");
+    }
+
+    #[test]
+    fn a_minimize_target_follows_whether_the_dock_is_away() {
+        // issue 2759: while the dock is tucked away by auto-hide (or hidden for a full-screen program) its icons are not on screen, so
+        // a window minimized then must not be told to fly to the hidden icon: the told rectangle is empty and Windows drops the flight
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dock/middle.rs")).unwrap().replace("\r\n", "\n");
+        let host = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dock/host.rs")).unwrap().replace("\r\n", "\n");
+        let tell = &text[text.find("fn tell_min_targets").unwrap()..];
+        let tell = &tell[..tell.find("\n    /// The centre of item").unwrap()];
+        assert!(tell.contains("host::dock_away_on"), "the away state is asked");
+        assert!(tell.contains("[0; 4]"), "away: every window is told an empty rectangle");
+        assert!(tell.contains("min_told"), "the away state is part of what was last told");
+        assert!(host.contains("pub fn dock_away_on"), "the host names the away state");
+        assert!(host.contains("d.tucked || d.fullscreen"), "away is tucked or full-screen");
+        assert!(host.contains("visibility_changed"), "a visibility change re-tells at once");
+        assert!(text.contains("pub fn visibility_changed"), "the middle island re-tells on a visibility change");
     }
 }

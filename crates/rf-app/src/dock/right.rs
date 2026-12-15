@@ -282,8 +282,14 @@ impl RightIsland {
             Some(s) => status_order::drawn(&s.dock_status_order, &s.dock_status_hidden, removable, languages, mode, super::sysstate::has_battery(cx)),
             None => status_order::drawn(&[], &[], removable, languages, mode, super::sysstate::has_battery(cx)),
         };
-        // the tray strip leaves Windows Security's own icon out while this button is drawn (tray_feed: no second shield)
-        super::tray_feed::SECURITY_BUTTON_SHOWN.store(list.contains(&Status::Security), std::sync::atomic::Ordering::Relaxed);
+        // the tray strip leaves Windows' own icon out while its button is drawn here, and takes it back when the user hides the
+        // button, so the icon falls back to the strip and its ^ panel instead of vanishing from both (issue 2741)
+        let buttons = rf_win::trayhost::own_icons::OwnButtons {
+            volume: list.contains(&Status::Volume),
+            network: list.contains(&Status::Network),
+            power: list.contains(&Status::Battery),
+        };
+        super::tray_feed::set_buttons_shown(buttons, list.contains(&Status::Security));
         list
     }
 
@@ -1212,7 +1218,7 @@ impl Render for RightIsland {
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
-        let snow = (crate::seasonal::on(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx)).then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
+        let snow = (crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx)).then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
         super::host::island_box(pal, fallback, k)
             .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full

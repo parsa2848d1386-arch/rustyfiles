@@ -337,7 +337,7 @@ fn found_mark<E: Styled + ParentElement>(title: &str, p: &Palette, row: E) -> E 
     )
 }
 
-fn collecting() -> bool {
+pub(crate) fn collecting() -> bool {
     COLLECT.with(|c| c.borrow().is_some())
 }
 
@@ -1125,6 +1125,7 @@ fn toolbar_icon_of(key: &str) -> L {
         "paste" => L::ClipboardPaste,
         "rename" => L::TextCursorInput,
         "share" => L::Share2,
+        "ferry" => L::Send,
         "delete" => L::Trash,
         "props" => L::Wrench,
         "edit" => L::FilePen,
@@ -1533,6 +1534,40 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         file_limits.push(file_limit);
         file_limits.sort_unstable();
     }
+    // The USB stop hotkey's card pair, right after the quick search's: same recording pill, its own capture action.
+    let usb_capture = crate::usb_hotkey::CAPTURE_ACTION;
+    let usb_waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(usb_capture);
+    let usb_shown: SharedString = if usb_waiting {
+        t!("Tuşlara basın…").into()
+    } else if s.usb_stop_hotkey_keys.trim().is_empty() {
+        t!("Kısayol seçin").into()
+    } else {
+        crate::keymap_editor::pretty(&s.usb_stop_hotkey_keys).into()
+    };
+    let usb_keys_desc = match crate::usb_hotkey::problem() {
+        Some(rf_win::hotkey::HotkeyError::Taken) if s.usb_stop_hotkey => t!("Bu kısayolu başka bir uygulama kullanıyor (ChatGPT, Gemini, PowerToys…): başka bir kısayol seçin"),
+        Some(rf_win::hotkey::HotkeyError::Invalid) if s.usb_stop_hotkey => t!("Bu kısayol kullanılamıyor: Ctrl, Alt, Shift ya da Win ile bir tuş seçin"),
+        _ => t!("Değiştirmek için tıklayıp yeni tuşlara basın"),
+    };
+    let usb_warn = s.usb_stop_hotkey && crate::usb_hotkey::problem().is_some();
+    let usb_pill = div()
+        .id("usb-keys")
+        .px_3()
+        .py_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if usb_warn { p.danger } else { p.border })
+        .text_sm()
+        .cursor_pointer()
+        .text_color(if usb_waiting { p.accent } else { p.text })
+        .hover(|d| d.bg(p.pressed))
+        .when(usb_waiting, |d| d.bg(p.selection))
+        .child(usb_shown)
+        .on_click(move |_, window, cx| {
+            crate::keymap_editor::start(usb_capture.to_string(), cx);
+            window.refresh();
+        })
+        .into_any_element();
     let pill = div()
         .id("qs-keys")
         .px_3()
@@ -1610,6 +1645,14 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             Some(t!("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır")),
             sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
         ),
+        card(
+            p,
+            L::Usb,
+            t!("USB sürücüsünü zorla durdur / yeniden bağla"),
+            Some(t!("Kısayol ilk çıkarılabilir USB sürücüsünü zorla durdurur; durdurulmuş bir sürücü varsa onu yeniden bağlar. Zorla durdurma yönetici yardımcısını ister")),
+            sw("usb-stop-hotkey", p, s.usb_stop_hotkey, |s, v| s.usb_stop_hotkey = v),
+        ),
+        card(p, L::Keyboard, t!("Kısayol"), Some(usb_keys_desc), usb_pill),
     ]
 }
 
@@ -1969,6 +2012,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
     v.push(card(p, L::SquarePlus, t!("Yeni sekmede açılan klasöre her zaman geç"), Some(t!("Bu ayar listeden veya kenar çubuğundan yeni sekmede açılan klasörler içindir. Ctrl+T veya artı düğmesi veya sekme menüsüyle açılan sekme her zaman öne gelir.")), sw("focus-tab", p, s.focus_new_tab, |s, v| s.focus_new_tab = v)));
+    v.push(card(
+        p,
+        L::ArrowRight,
+        t!("Yeni sekmeler geçerli sekmenin yanında açılsın"),
+        Some(t!("Yeni sekmede açılan klasör, Ctrl+T ve artı düğmesi: sekme en sona değil, öndeki sekmenin hemen ardına eklenir")),
+        sw("tabs-beside", p, s.new_tabs_beside, |s, v| s.new_tabs_beside = v),
+    ));
     part_at(v.len(), Sub::ContextMenu);
     v.push(card(
         p,
@@ -2254,6 +2304,14 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             t!("Şu an süslerin dönemi değil; bir sonraki dönem bir güncellemeyle gelir.")
         }),
         sw("seasonal-decor", p, s.seasonal_decor, |s, v| s.seasonal_decor = v),
+    ));
+    // the Dock on its own (issues 2525, 2667): the snow on the taskbar can go while the windows keep their frost
+    v.push(card(
+        p,
+        L::PanelBottom,
+        t!("No decorations on the Dock"),
+        Some(t!("The Dock and its Start menu stay without snow and frost, while the file manager's windows and HyperSearch keep the decorations.")),
+        sw("seasonal-decor-no-dock", p, s.seasonal_decor_no_dock, |s, v| s.seasonal_decor_no_dock = v),
     ));
     v
 }
@@ -2980,6 +3038,10 @@ fn hyperglass_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
             .into_any_element();
         rows.push(sub(p, which.title(), Some(which.desc()), control));
     }
+    rows.push(sub(
+        p, t!("Ekranı kaplayan pencerelerde kenar kırılmasını kapat"), None,
+        sw("hg-flat-maximized", p, s.hg_flat_maximized, |s, v| s.hg_flat_maximized = v),
+    ));
     // not a look but a cost: the glass of a window that is not in front stops following the screen (off by default)
     rows.push(sub(
         p,
@@ -3677,6 +3739,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let hidden = s.sidebar_hidden.clone();
     let libs = s.show_libraries;
     let user_folders = s.sidebar_user_folders;
+    let recent = s.sidebar_recent;
     let space = s.sidebar_drive_space;
     let bars = s.sidebar_drive_bars;
     let free = s.sidebar_drive_free;
@@ -3697,6 +3760,27 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 sub(&pp, t!("Kullanıcı klasörleri"), Some(t!("Masaüstü, İndirilenler, Belgeler, Resimler, Müzik ve Videolar sabitlenenlerden ayrı, kendi bölümlerinde")), switch("sb-user-folders", &pp, user_folders, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_user_folders = !user_folders)
                 })),
+                sub(
+                    &pp,
+                    t!("Son klasörler"),
+                    Some(t!("En son gidilen klasörler, sabitlenenlerin altında kendi bölümlerinde")),
+                    dropdown(
+                        "sb-recent",
+                        &pp,
+                        recent,
+                        vec![(0, t!("Kapalı").to_string()), (5, "5".to_string()), (10, "10".to_string())],
+                        |s, v| s.sidebar_recent = v,
+                    ),
+                ),
+                sub(
+                    &pp,
+                    t!("Klasör geçmişi"),
+                    Some(t!("Gidilen klasörler; kenar çubuğu, Ctrl+P, Ctrl+G ve komut paleti bunları gösterir")),
+                    button("sb-recent-clear", &pp, t!("Temizle"), |_, cx| {
+                        crate::folder_history::forget(None);
+                        cx.refresh_windows();
+                    }),
+                ),
                 sub(&pp, t!("Sürücüler"), None, switch("sb-drives", &pp, shown("drives"), {
                     let on = shown("drives");
                     move |_, cx| settings::update(cx, |s| show_section(s, "drives", !on))
@@ -3779,7 +3863,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             use crate::toolbar_layout::{Look, SEP};
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 31] = [
+            const BUTTONS: [(&str, &str, &str, bool); 32] = [
                 ("new", "tb-new", "Yeni", false),
                 ("newfolder", "tb-newfolder", "Yeni klasör", true),
                 ("cut", "tb-cut", "Kes", false),
@@ -3787,6 +3871,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ("paste", "tb-paste", "Yapıştır", false),
                 ("rename", "tb-rename", "Yeniden adlandır", false),
                 ("share", "tb-share", "Paylaş", false),
+                ("ferry", "tb-ferry", "Ferry ile gönder", true),
                 ("delete", "tb-delete", "Sil", false),
                 ("props", "tb-props", "Özellikler", false),
                 ("edit", "tb-edit", "Metin düzenleyicide düzenle", true),
@@ -4534,6 +4619,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Ayrıntılar ve Sütunlar görünümünde. Kapalıyken öğe, satırının neresinden tutulursa tutulsun sürüklenir.")),
         sw("row-box", p, s.row_selection_box, |s, v| s.row_selection_box = v),
     ));
+    v.push(card(
+        p,
+        L::ListChecks,
+        t!("Ayrıntılar görünümünde yalnızca ad ve simgeyle seç"),
+        Some(t!("Satırın geri kalanı boş alan gibi davranır. Seçim kutusu yalnızca ada veya simgeye değdiğinde öğeyi seçer.")),
+        sw("details-name-only", p, s.details_name_only, |s, v| s.details_name_only = v),
+    ));
     v.push(card(p, L::FolderUp, t!("Yukarı çıkınca önceki klasörü seç"), None, sw("prev-sel", p, s.select_previous_on_up, |s, v| s.select_previous_on_up = v)));
     v.push(card(
         p,
@@ -4607,7 +4699,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::Move,
             t!("Sürüklerken üzerinde bekletilen klasör açılsın"),
-            Some(t!("Dosyaları bir klasörün (listede, kenar çubuğunda ya da ağaçta) üzerinde bir an tutunca o klasör açılır; bırakma daha derine yapılabilir")),
+            Some(t!("Dosyaları bir klasörün (listede, kenar çubuğunda, ağaçta ya da adres çubuğunda) üzerinde bir an tutunca o klasör açılır; bırakma daha derine yapılabilir")),
             sw("spring-folders", p, s.spring_folders, |s, v| s.spring_folders = v),
         ));
         use crate::settings::QuickExtract as X;
@@ -6304,7 +6396,7 @@ fn download_update_now(cx: &mut App) {
 
 const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
 const SITE_URL: &str = "https://rustyfiles.com";
-const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
+const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
 const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
 const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
 

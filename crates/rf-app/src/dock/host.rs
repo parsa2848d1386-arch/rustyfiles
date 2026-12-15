@@ -347,6 +347,9 @@ struct Dock {
     geo: Option<Geo>,
     /// What the islands hold at this width (see `rf_win::dock::monitors::content`).
     content: Content,
+    /// How many launchers stand at the left island's right end (the pinned apps that are not running, with `dock_pins_left`): what the
+    /// island wants is that much wider, on every dock (issue 3072).
+    left_pins: usize,
     /// A full-screen program is in front on this monitor: the islands are hidden.
     fullscreen: bool,
     /// The dock was brought up over a full-screen program for the Start panel ([`peek_over_fullscreen`]): until then it stays up
@@ -485,6 +488,10 @@ impl Host {
         let vertical = self.prefs.position == DockEdge::Right;
         let (left_field, right_with_bell) = plan::secondary_lengths(vertical, Search::Field, self.clock_width, true);
         let (left_button, _) = plan::secondary_lengths(vertical, Search::Button, self.clock_width, true);
+        // (the launchers at the left island's right end are part of what it wants, so the search field gives way before the middle
+        // island is squeezed: issue 3072)
+        let pins = super::left::pins_extra(dock.left_pins);
+        let (left_field, left_button) = (left_field + pins, left_button + pins);
         monitors::content(
             false,
             &Wants {
@@ -545,6 +552,11 @@ pub fn dock_edge(cx: &App) -> DockEdge {
     cx.try_global::<Host>().map_or_else(|| cx.try_global::<Settings>().map_or(DockEdge::Bottom, |s| s.dock_position.edge()), |h| h.prefs.position)
 }
 
+/// Start and search stand in the middle with the apps ("Start and search in the middle"): on a bottom dock, apps not on the left.
+pub fn start_in_middle(cx: &App) -> bool {
+    cx.try_global::<Host>().is_some_and(|h| h.prefs.left_centre.is_some() && !h.prefs.apps_left && h.prefs.position == DockEdge::Bottom)
+}
+
 pub fn vertical(cx: &App) -> bool {
     dock_edge(cx) == DockEdge::Right
 }
@@ -572,6 +584,12 @@ pub fn visible_glass_rect(kind: Kind, cx: &App) -> Option<Rect> {
 /// [`visible_glass_rect`] for the dock on this monitor.
 pub fn visible_glass_rect_on(mon: MonId, kind: Kind, cx: &App) -> Option<Rect> {
     cx.try_global::<Host>()?.dock(mon)?.geo.map(|g| g.glass(kind))
+}
+
+/// Whether this monitor's dock is away from the screen (auto-hide tucked, or hidden for a full-screen program): no icon of it is on
+/// screen to fly a minimized window to (issue 2759). `false` while the host or the dock is unknown, which tells nothing about away.
+pub fn dock_away_on(mon: MonId, cx: &App) -> bool {
+    cx.try_global::<Host>().and_then(|h| h.dock(mon)).is_some_and(|d| d.tucked || d.fullscreen)
 }
 
 /// A side island's glass as it is DRAWN NOW on this monitor's dock (device px, screen coordinates): [`visible_glass_rect_on`] with its
@@ -890,6 +908,20 @@ pub fn set_width(mon: MonId, kind: Kind, width: f32, cx: &mut App) -> bool {
     true
 }
 
+/// The left island of `mon`'s dock has `n` launchers at its right end now (issue 3072): the dock is placed again, because what the
+/// island holds at this width may change with them. False when the host has no dock for it yet; the island tells it again with its
+/// next width.
+pub fn set_left_pins(mon: MonId, n: usize, cx: &mut App) -> bool {
+    let Some(host) = host_mut(cx) else { return false };
+    let Some(dock) = host.dock_mut(mon) else { return false };
+    if dock.left_pins == n {
+        return true;
+    }
+    dock.left_pins = n;
+    request_layout(cx);
+    true
+}
+
 /// What the system is told about one island's window for a layout: where it is, and which part of it takes the pointer (`None`: the
 /// island's own view decides, see [`request_layout`]).
 struct Job {
@@ -1090,6 +1122,18 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
         d.slide_gen = d.slide_gen.wrapping_add(1);
         std::mem::replace(&mut d.sliding, false)
     });
+    // (the middle island tells the shell hook again where minimized windows go: at the icon that is on screen, or nowhere while the
+    // dock is away (issue 2759); taken out first so the borrow of the host below is free)
+    let middle = host_mut(cx).and_then(|h| h.dock_mut(mon)).and_then(|d| d.middle.take());
+    if let Some(middle) = &middle {
+        middle.update(cx, |v, cx| v.visibility_changed(cx));
+    }
+    if let Some(middle) = middle
+        && let Some(h) = host_mut(cx)
+        && let Some(d) = h.dock_mut(mon)
+    {
+        d.middle = Some(middle);
+    }
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(dock) = host.dock(mon) else { return };
     let visible = !dock.fullscreen && !dock.tucked;
@@ -1644,6 +1688,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         widths,
         geo: None,
         content: Content { primary: false, search: Search::Field, bell: true },
+        left_pins: 0,
         fullscreen: rf_win::dock::fullscreen::on_monitor(d.info.rect),
         peek_until: None,
         tucked: false,
@@ -1986,6 +2031,16 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
     super::gaps::refresh(cx);
     // The one bar follows the dock. It goes as the dock tucks away and stands again as the dock comes up.
     super::band_backdrop::refresh(cx);
+    // (the minimize targets follow the dock's away state at once, slide or no slide (issue 2759))
+    let middle = host_mut(cx).and_then(|h| h.dock_mut(mon)).and_then(|d| d.middle.take());
+    if let Some(middle) = middle {
+        middle.update(cx, |v, cx| v.visibility_changed(cx));
+        if let Some(h) = host_mut(cx)
+            && let Some(d) = h.dock_mut(mon)
+        {
+            d.middle = Some(middle);
+        }
+    }
     cx.spawn(async move |cx| {
         loop {
             // One step per refresh of the display (`DwmFlush` on a worker thread): a 15 ms timer, which Windows rounds to its own
@@ -2061,7 +2116,11 @@ fn autohide_step(cx: &mut App) -> bool {
     }
     let Some((x, y)) = cursor_px() else { return true };
     let active = host.active_dock().id;
-    let busy = super::panel::is_open(cx) || super::app_menu::is_open(cx) || super::island_menu::is_open(cx) || super::sys_menu::is_open(cx);
+    let busy = super::panel::is_open(cx)
+        || super::app_menu::is_open(cx)
+        || super::island_menu::is_open(cx)
+        || super::sys_menu::is_open(cx)
+        || super::hover_preview::is_shown(cx);
     let for_windows = cx.try_global::<Settings>().is_some_and(|s| s.dock_autohide_windows);
     let after = cx.try_global::<Settings>().map_or(AUTOHIDE_AFTER, |s| Duration::from_millis(u64::from(s.dock_autohide_delay) * 100));
     let reveal_after = Duration::from_millis(cx.try_global::<Settings>().map_or(0, |s| s.dock_reveal_delay as u64 * 10));
@@ -2768,6 +2827,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         widths,
         geo: Some(geo),
         content: Content::HOME,
+        left_pins: 0,
         fullscreen: false,
         peek_until: None,
         tucked: false,
