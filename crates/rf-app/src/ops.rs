@@ -581,8 +581,12 @@ impl FolderView {
         });
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, kind))) = rx.await else { return };
+            let cut = paths.clone();
             let _ = cx.update(|cx| {
-                crate::status_center::transfer_then(cx, kind, paths, dest, move |_, cx| {
+                crate::status_center::transfer_then(cx, kind, paths, dest, move |arrived, cx| {
+                    if !arrived.is_empty() {
+                        crate::cut_marks::pasted(kind, &cut);
+                    }
                     let _ = this.update(cx, |v, cx| v.refresh(cx));
                 })
             });
@@ -765,7 +769,15 @@ impl FolderView {
                             }
                         });
                     }
-                    Some((paths, kind)) => crate::status_center::transfer_then(cx, kind, paths, dir, select),
+                    Some((paths, kind)) => {
+                        let cut = paths.clone();
+                        crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| {
+                            if !arrived.is_empty() {
+                                crate::cut_marks::pasted(kind, &cut);
+                            }
+                            select(arrived, cx)
+                        })
+                    }
                     None => crate::status_center::paste_virtual(cx, dir, select),
                 }
             });
@@ -807,9 +819,6 @@ impl FolderView {
     /// The selection into the other pane of a split tab (issue 152); nothing in a tab that is not split or inside an archive.
     pub fn to_other_pane(&mut self, kind: Transfer, cx: &mut Context<Self>) {
         if !self.dual || self.renaming.is_some() {
-            return;
-        }
-        if self.current_dir().is_some_and(|d| crate::archive_view::split(&d).is_some()) {
             return;
         }
         let paths = self.selection_paths();
@@ -1642,18 +1651,45 @@ fn pasted_stem(what: &str, now: chrono::NaiveDateTime) -> String {
     format!("{what} {}", now.format("%Y-%m-%d %H%M%S"))
 }
 
+/// Encodes a pasted picture in the format Settings names (issue 2795): PNG as before, JPG (RGB8: JPEG has no alpha) and
+/// lossless WebP. A picture the clipboard already held as a PNG is decoded first when another format is asked.
+fn encode_pasted_image(img: &image::RgbaImage, format: crate::settings::PasteImageFormat) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match format {
+        crate::settings::PasteImageFormat::Png => img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)?,
+        crate::settings::PasteImageFormat::Jpeg => {
+            // a JPEG has no transparency: the picture is laid on white, as Paint does (to_rgb8 alone would keep the colour hidden under
+            // a clear pixel)
+            let mut flat = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            for (p, src) in flat.pixels_mut().zip(img.pixels()) {
+                for c in 0..3 {
+                    let a = u16::from(src.0[3]);
+                    p.0[c] = ((u16::from(src.0[c]) * a + 255 * (255 - a)) / 255) as u8;
+                }
+            }
+            flat.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)?
+        }
+        crate::settings::PasteImageFormat::Webp => img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::WebP)?,
+    }
+    Ok(bytes)
+}
+
 /// Writes the clipboard's text or picture into `dir` as a new file ("Yapıştırılan metin ....txt", "Yapıştırılan resim ....png"; a
-/// picture that came as a bitmap is saved as PNG), then selects it with its rename box open, as a new file is.
+/// picture is saved in the format Settings names, PNG unless it says otherwise), then selects it with its rename box open, as a new
+/// file is.
 fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &mut App) {
+    let format = cx.global::<crate::settings::Settings>().paste_image_format;
     let task = cx.background_spawn(async move {
         let (label, ext, bytes) = match what {
             Pasted::Text(t) => (t!("Yapıştırılan metin"), ".txt", t.into_bytes()),
-            Pasted::Png(png) => (t!("Yapıştırılan resim"), ".png", png),
+            Pasted::Png(png) if format == crate::settings::PasteImageFormat::Png => (t!("Yapıştırılan resim"), ".png", png),
+            Pasted::Png(png) => {
+                let img = image::load_from_memory(&png)?.into_rgba8();
+                (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
+            }
             Pasted::Rgba { w, h, rgba } => {
                 let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| anyhow::anyhow!("picture size"))?;
-                let mut png = Vec::new();
-                img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
-                (t!("Yapıştırılan resim"), ".png", png)
+                (t!("Yapıştırılan resim"), format.ext(), encode_pasted_image(&img, format)?)
             }
         };
         let stem = pasted_stem(label, chrono::Local::now().naive_local());
@@ -1852,16 +1888,21 @@ impl FolderView {
         }
         let (tx, rx) = oneshot::channel::<Option<String>>();
         let started = program.clone();
-        std::thread::spawn(move || {
-            let mut failed = None;
-            for f in &files {
-                if let Err(e) = rf_win::openrules::open_in(&started, f) {
-                    log::warn!("open with {started:?}: {e:#}");
-                    failed = Some(format!("{e:#}"));
-                    break;
+        // an item inside an archive is extracted first (issue 2995). When extraction fails the
+        // sender is dropped with the action and the Status Center shows why.
+        crate::archive_view::with_real_items(cx, files, move |real| {
+            std::thread::spawn(move || {
+                let mut failed = None;
+                for f in &real {
+                    if let Err(e) = rf_win::openrules::open_in(&started, f) {
+                        log::warn!("open with {started:?}: {e:#}");
+                        failed = Some(format!("{e:#}"));
+                        break;
+                    }
                 }
-            }
-            let _ = tx.send(failed);
+                let _ = tx.send(failed);
+            });
+            Ok(())
         });
         cx.spawn_in(window, async move |_, cx| {
             if let Ok(Some(why)) = rx.await {
@@ -1880,10 +1921,17 @@ impl FolderView {
         .detach();
     }
 
-    pub fn open_with(&self) {
+    /// Windows' own chooser for the selected file. An item inside an archive is extracted
+    /// first so the chooser is given a real file (issue 2995).
+    pub fn open_with(&self, cx: &mut App) {
         if let Some(p) = self.selection_paths().into_iter().next() {
-            rf_win::sta::run(move |_| {
-                let _ = rf_win::shell::open_with(&p);
+            crate::archive_view::with_real_items(cx, vec![p], move |real| {
+                if let Some(p) = real.into_iter().next() {
+                    rf_win::sta::run(move |_| {
+                        let _ = rf_win::shell::open_with(&p);
+                    });
+                }
+                Ok(())
             });
         }
     }
@@ -1939,6 +1987,20 @@ mod tests {
         let second = fileops::unique_name(&dir, &stem, ".png");
         assert_eq!(second.file_name().unwrap().to_string_lossy(), "Pasted image 2026-12-08 143005 (2).png");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue 2795: the format Settings names decides the bytes of a pasted picture; PNG as before, JPG and WebP by their
+    /// well-known signatures.
+    #[test]
+    fn pasted_picture_is_encoded_in_the_format_settings_names() {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let png = super::encode_pasted_image(&img, crate::settings::PasteImageFormat::Png).unwrap();
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let jpg = super::encode_pasted_image(&img, crate::settings::PasteImageFormat::Jpeg).unwrap();
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+        let webp = super::encode_pasted_image(&img, crate::settings::PasteImageFormat::Webp).unwrap();
+        assert_eq!(&webp[..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
     }
 
     /// Issue 862: the keys whose cursor says "link" make shortcuts; Ctrl alone still copies and Shift alone moves.

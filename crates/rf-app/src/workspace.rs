@@ -27,6 +27,10 @@ mod preview_dock;
 // commands typed into the address field (setting `address_commands`): what the Enter handler does with text that is not a place
 #[path = "address_cmd.rs"]
 mod address_cmd;
+// the sidebar's folder groups under the pins (setting `sidebar_groups_on`): their headings, rows and New group button
+#[path = "sidebar_groups_view.rs"]
+mod sidebar_groups_view;
+
 // the bookmarks bar under the address bar (setting `bookmarks_bar`, issue 694)
 #[path = "bookmarks_bar.rs"]
 mod bookmarks_bar;
@@ -1466,6 +1470,27 @@ fn look_pair(selection: &[(PathBuf, bool)], inside_archive: impl Fn(&Path) -> bo
     }
 }
 
+/// Two files selected in one pane, for the preview pane to offer their diff (issue 1915): the pair Space gives DirectLook
+/// (`look_pair`), the upper one first. A selection of more or fewer, a folder, or an item inside an archive gives none.
+fn two_selected_files(tab: &FolderView) -> Option<(PathBuf, PathBuf)> {
+    let mut sel = tab.selected.iter().copied();
+    let (Some(a), Some(b), None) = (sel.next(), sel.next(), sel.next()) else { return None };
+    // (the pane asks at every frame: the list is walked with plain compares and left at the second one)
+    let shown: Vec<(PathBuf, bool)> =
+        tab.visible.iter().copied().filter(|&ei| ei == a || ei == b).take(2).filter_map(|ei| Some((tab.path_of(ei)?, tab.entries.get(ei as usize)?.is_dir()))).collect();
+    look_pair(&shown, |p| crate::archive_view::split_inside(p).is_some())
+}
+
+/// The one file selected in a pane (folders and other selections give none).
+fn one_selected_file(tab: &FolderView) -> Option<PathBuf> {
+    let mut sel = tab.selected.iter().copied();
+    let (Some(ei), None) = (sel.next(), sel.next()) else { return None };
+    if tab.entries.get(ei as usize)?.is_dir() {
+        return None;
+    }
+    tab.path_of(ei)
+}
+
 /// True for a picture that a double click or Enter should show in DirectLook (Settings → DirectLook → "Open pictures in
 /// DirectLook") instead of handing it to the system's photo viewer, whose arrows only walk the folder it was given.
 pub(crate) fn opens_in_look(path: &std::path::Path, cx: &App) -> bool {
@@ -2430,6 +2455,18 @@ impl Workspace {
         self.tabs[self.active].view()
     }
 
+    /// The two files the preview pane offers to compare (issue 1915): two selected in the active pane, or, in a split tab, one
+    /// selected in each pane, the left (or top) pane's first, as the panes are laid out.
+    pub(crate) fn preview_pair(&self, cx: &App) -> Option<(PathBuf, PathBuf)> {
+        let here = self.active_tab().read(cx);
+        if here.selected.len() != 1 {
+            return two_selected_files(here);
+        }
+        let tab = &self.tabs[self.active];
+        let (left, right) = (one_selected_file(tab.left.read(cx))?, one_selected_file(tab.right.as_ref()?.read(cx))?);
+        look_pair(&[(left, false), (right, false)], |p| crate::archive_view::split_inside(p).is_some())
+    }
+
     /// Tab (`forward`) and Shift+Tab: the keyboard goes round the window's panes, the address bar, the folder tree (when it is on
     /// screen) and the file list, as Explorer's Tab does (issue 38: "TAB does not work anywhere"). A rename in the list keeps it.
     /// In the Open / Save dialog the name box is one of the stops, right after the list, as in Windows' own dialog.
@@ -2921,6 +2958,18 @@ impl Workspace {
         self.activate(next.min(self.tabs.len() - 1), window, cx);
     }
 
+    /// A press on tab `ix`: it comes to the front, and with Settings › "Double click closes a tab" on, a second press at once closes
+    /// it (issue 2906). A pinned tab is never closed this way, as its x is not shown either. Off by default: a double click is easy to
+    /// make by accident.
+    fn tab_pressed(&mut self, ix: usize, click_count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let closes = click_count == 2 && cx.global::<crate::settings::Settings>().double_click_closes_tab && self.tabs.get(ix).is_some_and(|t| !t.pinned);
+        if closes {
+            self.close_tab(ix, window, cx);
+        } else {
+            self.activate(ix, window, cx);
+        }
+    }
+
     /// Removes a temporarily-snapped tab when the pointer drags back out of the tab bar or cancels (without recording it in closed-tab history).
     fn remove_snapped_tab(&mut self, ix: usize, restore_active: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() && self.tabs.len() > 1 {
@@ -3206,6 +3255,8 @@ impl Workspace {
         // the tab's folder in a terminal, as the tab's own small button does (a Discord request, 2026-12-04: with that button
         // switched off in Settings there was no way to it from the tab)
         if let Some(dir) = self.tabs.get(ix).and_then(|t| tab_terminal_dir(t.view().read(cx).location())) {
+            #[cfg(windows)]
+            let in_explorer = dir.clone();
             let open = move |_: &mut Window, cx: &mut App| {
                 let dir = dir.clone();
                 cx.background_spawn(async move {
@@ -3214,6 +3265,21 @@ impl Workspace {
                 .detach();
             };
             items.insert(5, Item::action(t!("Terminalde aç"), MenuIcon::Lucide(L::SquareTerminal), open));
+            // the tab's folder in Windows' own File Explorer, for what only Explorer's menus carry, such as an encryption
+            // program's right-click entries (issue 2845). Explorer's own "open in new window" verb, so it is not handed back to us
+            // when rustyfiles is the default; its window is left alone by the catch of Explorer windows
+            #[cfg(windows)]
+            items.insert(
+                6,
+                Item::action(t!("Dosya Gezgini'nde aç"), MenuIcon::Lucide(L::FolderOpen), move |_, cx| {
+                    let dir = in_explorer.clone();
+                    cx.background_spawn(async move {
+                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                        rf_win::default_fm::open_place_in_explorer(&dir.to_string_lossy());
+                    })
+                    .detach();
+                }),
+            );
         }
         if !saved.is_empty() {
             let open: Vec<Item> = saved
@@ -4433,7 +4499,8 @@ impl Workspace {
                     None => shown.to_string(),
                 };
                 let name = window.text_system().layout_line(measured.as_str(), name_px, &[name_style.to_run(measured.len())], None).width;
-                (f32::from(name) + TAB_CHROME_W + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, TAB_MAX_W)
+                let close = if close_buttons { 0. } else { TAB_CLOSE_W };
+                (f32::from(name) + TAB_CHROME_W - close + if term_dir.is_some() { TAB_TERMINAL_W } else { 0. }).clamp(TAB_MIN_W, TAB_MAX_W)
             } else {
                 tab_w
             };
@@ -4500,12 +4567,14 @@ impl Workspace {
                         ))
                     })
                     .when(!active, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
-                    .child(match shell_tab_icon {
-                        Some(image) => {
-                            img(image).size(px(14.)).flex_shrink_0().into_any_element()
-                        }
-                        None if windows_home_tab => crate::icons::windows_home_icon(px(14.)),
-                        None => Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
+                    // a narrow tab gives its icon's room to its name (issue 279: at the narrowest a tab showed only its icon and "…";
+                    // the path is in its tip)
+                    .when(roomy, |d| {
+                        d.child(match shell_tab_icon {
+                            Some(image) => img(image).size(px(14.)).flex_shrink_0().into_any_element(),
+                            None if windows_home_tab => crate::icons::windows_home_icon(px(14.)),
+                            None => Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element(),
+                        })
                     })
                     .child(
                         div()
@@ -4601,10 +4670,10 @@ impl Workspace {
                     ))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             // Keep the title bar from turning a tab drag into a window move.
                             cx.stop_propagation();
-                            this.activate(i, window, cx)
+                            this.tab_pressed(i, ev.click_count, window, cx)
                         }),
                     )
                     .on_mouse_down(
@@ -4669,7 +4738,7 @@ impl Workspace {
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 if ev.position.y < strip_bottom {
                                     cx.stop_propagation();
-                                    this.activate(i, window, cx)
+                                    this.tab_pressed(i, ev.click_count, window, cx)
                                 }
                             }),
                         )
@@ -5141,9 +5210,9 @@ impl Workspace {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.activate(i, window, cx)
+                    this.tab_pressed(i, ev.click_count, window, cx)
                 }),
             )
             .on_mouse_down(
@@ -5217,7 +5286,9 @@ impl Workspace {
             }
         }
         let w = if sidebar {
-            w.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+            // (the file list keeps its minimum width beside the sidebar, as it does beside the pane: 420 px used to be the end, a user
+            // asked for no limit, issue 3177)
+            w.clamp(SIDEBAR_MIN, sidebar_drag_max(self.viewport_w))
         } else {
             // (the list keeps its minimum width beside the pane and the sidebar)
             let side = if !self.sidebar_open { 0. } else if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
@@ -5509,6 +5580,10 @@ impl Workspace {
                 items.push(Item::sub(t!("Simge"), MenuIcon::Lucide(now.unwrap_or(L::Folder)), choices));
             }
         }
+        // the sidebar's folder groups, while they are on: Add to group, Remove from group
+        if !root {
+            items.extend(crate::sidebar_groups::menu_items(&path, cx));
+        }
         if !root && cx.global::<crate::settings::Settings>().menu.tags && !cx.global::<crate::tags::Tags>().0.defs.is_empty() {
             items.push(Item::sub(t!("Etiketler"), MenuIcon::Lucide(L::Tag), crate::tags::menu_items(std::slice::from_ref(&path), cx)));
         }
@@ -5723,6 +5798,7 @@ impl Workspace {
         if let Some(list) = crate::places::pins_after(&pins, from, Some(to)) {
             crate::settings::update(cx, |s| s.pinned = Some(list));
         }
+        crate::sidebar_groups::follow(cx, from, Some(to));
         self.places.update(cx, |p, cx| p.refresh(cx));
         for t in &self.tabs {
             for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
@@ -6007,7 +6083,7 @@ impl Workspace {
 
     /// Navigation row: back / forward / up / refresh, the Omnibar (one box for path, search and
     /// commands, like Files) and the Status Center button.
-    fn render_toolbar(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let popups_open = self.popups_open(cx);
         let explorer_look = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
         let tab = self.active_tab().read(cx);
@@ -6031,7 +6107,7 @@ impl Workspace {
         } else if self.editing_address {
             crate::rtl::selection(&self.address, rems(0.875), crate::text_menu::input(&self.address).appearance(false)).into_any_element()
         } else {
-            self.render_breadcrumb(&loc, p, cx).into_any_element()
+            self.render_breadcrumb(&loc, p, window, cx).into_any_element()
         };
         let focused = self.editing_address || searching;
         let chip = active_query.filter(|_| !searching).map(|q| {
@@ -6257,7 +6333,8 @@ impl Workspace {
 
         let tab = self.active_tab().read(cx);
         let in_folder = tab.location().path().is_some();
-        let (sel, _, _) = tab.selection_summary();
+        // only the count is wanted here: selection_summary walks every selected entry (100,000 after Ctrl+A) on every frame
+        let sel = tab.selected.len();
         let has_sel = sel > 0;
         // the Extract button (discussion 677) is for a selection of archives only; worked out only while the button is on, and only for a
         // selection a glance can take in
@@ -6830,7 +6907,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_breadcrumb(&mut self, loc: &Location, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_breadcrumb(&mut self, loc: &Location, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let drop_bg = p.selection;
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
         let room = self.crumb_room.clone();
@@ -6867,10 +6944,18 @@ impl Workspace {
             other => vec![(crate::i18n::td(&other.title()), other.clone())],
         };
         // Too long for the address box: hide leading segments after the drive behind "…"
-        // (the current folder must stay visible). Widths are estimated from text length.
+        // (the current folder must stay visible). Each name is measured as it is drawn: counting
+        // letters at one width let wide letters through at half their size and the last folder
+        // was cut (issue 895).
         let measured = self.crumb_room.get();
-        let budget = if measured > 0. { measured + 30. } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
-        let est = |l: &str| l.chars().count() as f32 * 7.4 + 30.;
+        let budget = if measured > 0. { measured } else { self.viewport_w - 260. - 4. * 36. - 9. * 36. - 90. };
+        let sm = px(f32::from(window.rem_size()) * 0.875);
+        let font = window.text_style().font();
+        let ts = window.text_system();
+        let est = |l: &str| {
+            let run = TextRun { len: l.len(), font: font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+            crumb_width(f32::from(ts.layout_line(l, sm, &[run], None).width))
+        };
         let mut crumbs = crumbs;
         let mut hidden: Option<Location> = None;
         while crumbs.len() > 2 && crumbs.iter().map(|(l, _)| est(l)).sum::<f32>() + 60. > budget {
@@ -7878,6 +7963,10 @@ impl Workspace {
         };
         // the folder tree stands right under the pinned folders, above the drives and the tags (the
         // tree is what one works in, the drives and tags are looked at less often)
+        // the user's folder groups, under the pins (`sidebar_groups_on`, off by default)
+        let (with_groups, group_shown) = self.append_sidebar_groups(col, &cur, rail, p, cx);
+        col = with_groups;
+        shown_elsewhere |= group_shown;
         let hidden = cx.global::<crate::settings::Settings>().sidebar_hidden.clone();
         let shown = |k: &str| !hidden.iter().any(|h| h == k);
         // (with the folder tree on, the drives are the tree's roots: the user found the second list of them needless)
@@ -8677,6 +8766,8 @@ fn vertical_tabs_width(setting: f32, collapsed: bool) -> f32 {
 }
 /// A tab's width besides its name: the padding, the icon and its gap, the close button and its gap.
 const TAB_CHROME_W: f32 = 12. + 14. + 8. + 8. + 22. + 4. + 2.;
+/// The close button and its gap, in [`TAB_CHROME_W`]: taken off when the setting hides the button.
+const TAB_CLOSE_W: f32 = 22. + 8.;
 /// The terminal button and its gap, on a tab that has one.
 const TAB_TERMINAL_W: f32 = 22. + 8.;
 const SIDEBAR_MIN: f32 = 160.;
@@ -8724,7 +8815,7 @@ fn bar_menu_pos(button: Bounds<Pixels>, windows_theme: bool) -> Point<Pixels> {
 #[cfg(test)]
 mod bar_menu_tests {
     // (not `use super::*` nor `use gpui_kit::*`: either brings gpui's `test` attribute in, and `#[test]` expands into itself)
-    use super::bar_menu_pos;
+    use super::{bar_menu_pos, crumb_width};
     use gpui_kit::{Bounds, point, px, size};
 
     /// Issue 1876: the menu of the bar's "More" and "New" buttons used to open where the cursor was, so clicking the button's right
@@ -8736,6 +8827,13 @@ mod bar_menu_tests {
         // (a button further right, and the bar's other look: still its own left edge, under the bar)
         let new = Bounds::new(point(px(96.), px(100.)), size(px(84.), px(32.)));
         assert_eq!(f32::from(bar_menu_pos(new, true).x), 96., "each button opens its own menu on its own edge");
+    }
+
+    /// Issue 895: a folder name is measured as drawn, so a name of wide letters takes its real room in the address bar.
+    #[test]
+    fn a_crumb_takes_its_measured_name_and_its_chevron() {
+        assert_eq!(crumb_width(84.), 114.);
+        assert_eq!(crumb_width(0.), 30.);
     }
 }
 
@@ -9005,7 +9103,12 @@ fn rail_peek_bg_color(glass_on: bool, sampled: Option<Hsla>, content_bg: Hsla) -
     }
 }
 const RAIL_SNAP: f32 = 120.;
-const SIDEBAR_MAX: f32 = 420.;
+/// The widest a saved sidebar width is taken; while it is dragged it may grow as far as the list keeps its minimum width.
+const SIDEBAR_MAX: f32 = 2400.;
+/// How wide the sidebar may be dragged in a window this wide: the list keeps its minimum width (issue 3177).
+fn sidebar_drag_max(viewport_w: f32) -> f32 {
+    (viewport_w - rf_core::previewpane::LIST_MIN_W).clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+}
 const PREVIEW_MIN: f32 = 220.;
 /// The widest a saved preview width is taken. While it is dragged the pane may grow as far as the list keeps its own minimum width
 /// (720 px used to be the end: too narrow to read a whole PDF page, a user asked on Threads, 2026-11-18).
@@ -9186,6 +9289,11 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
 /// The height of every part of the address bar's path (the home button, the chevrons, the folders): one height, so each is clickable over
 /// all it lights up (issue 835: the home button and the chevrons were shorter than the folders).
 const CRUMB_H: f32 = 24.0;
+
+/// The room one address bar folder takes: its measured name plus the chevron before it and the padding around it (issue 895).
+fn crumb_width(text_width: f32) -> f32 {
+    text_width + 30.
+}
 
 pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
     drop_files_then(paths, dest, cx, |_| {});
@@ -9623,8 +9731,8 @@ fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
     if let Some(server) = rf_win::network::server_root(path) {
         return vec![(rf_core::history::redact_credentials(&server), Location::Path(path.to_path_buf()))];
     }
-    if rf_win::ftp::is_ftp(path) {
-        return ftp_breadcrumbs(path);
+    if rf_win::ftp::is_remote(path) {
+        return remote_breadcrumbs(path);
     }
     let mut out = Vec::new();
     let mut acc = PathBuf::new();
@@ -9648,10 +9756,12 @@ fn breadcrumbs(path: &Path, real: bool) -> Vec<(String, Location)> {
     out
 }
 
-/// An FTP folder's crumbs, made from its address: the server (its user, never its password, in the label), then each folder. Taken
-/// apart as a path, `ftp://` is no root: its two slashes were lost and every crumb, and a pin made from one, became `ftp:\...`
-/// (issue 1800).
-fn ftp_breadcrumbs(path: &Path) -> Vec<(String, Location)> {
+/// The crumbs of an ftp or sftp folder are made from its address.
+/// The server comes first and each folder follows it.
+/// The password never shows in a label.
+/// Taken apart as a path the address loses its two slashes.
+/// A pin made from such a crumb then kept a broken address (issue 1800).
+fn remote_breadcrumbs(path: &Path) -> Vec<(String, Location)> {
     let s = path.to_string_lossy().replace('\\', "/");
     let Some(i) = s.find("://") else { return Vec::new() };
     let (scheme, rest) = s.split_at(i + 3);
@@ -10025,7 +10135,7 @@ impl Render for Workspace {
             tab_claimed: self.tab_lens_claimed,
             plus_claimed: self.plus_lens_claimed,
         };
-        let toolbar = self.render_toolbar(&p, cx);
+        let toolbar = self.render_toolbar(&p, window, cx);
         let bookmarks_bar = self.render_bookmarks_bar(&p, window, cx);
         // the command bar acts on the tab's list: not in Settings, nor on Home's shelves…
         // (the Windows look keeps it on Home too by default, greyed out as Explorer's is: it went away and the page jumped up,
@@ -10519,6 +10629,8 @@ impl Render for Workspace {
                 let target = self.active_tab().read(cx).preview_target();
                 self.preview.update(cx, |pv, cx| pv.set_target(target, cx));
             }
+            let pair = self.preview_pair(cx);
+            self.preview.update(cx, |pv, cx| pv.set_pair(pair, cx));
             if floating_preview {
                 let pw = self.preview_w.min((self.viewport_w - content_side_used - 40.).max(PREVIEW_MIN));
                 Some(
@@ -11044,6 +11156,9 @@ impl Render for Workspace {
                     .items_center()
                     .justify_center()
                     .bg(hsla(0., 0., 0., 0.3))
+                    // the pointer over the dialog is not over the folder behind it: without this the rows under it kept their hover, and
+                    // their details cards (a folder's name, dates and path) opened over the dialog (issue 3048); the other dialogs' veils do it too
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(br)
             }))
@@ -11058,6 +11173,15 @@ mod tests {
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_sidebar_may_be_dragged_wider_than_420_px_while_the_list_keeps_its_room() {
+        assert_eq!(super::sidebar_drag_max(1600.), 1600. - rf_core::previewpane::LIST_MIN_W);
+        assert!(super::sidebar_drag_max(1600.) > 420.);
+        // a narrow window never pushes the limit under the sidebar's own minimum
+        assert_eq!(super::sidebar_drag_max(300.), super::SIDEBAR_MIN);
+        assert_eq!(super::sidebar_drag_max(9000.), super::SIDEBAR_MAX);
+    }
 
     #[test]
     fn space_compares_two_selected_files_only() {
@@ -11123,6 +11247,18 @@ mod tests {
         // the server alone, and a path that came back with backslashes
         assert_eq!(breadcrumbs(Path::new("ftp://host"), false), vec![("host".to_string(), Location::Path(PathBuf::from("ftp://host")))]);
         assert_eq!(breadcrumbs(Path::new(r"ftp://host\a"), false).last().map(|c| &c.1), Some(&Location::Path(PathBuf::from("ftp://host/a"))));
+        // the same address keeping for sftp (issue 1800)
+        let s = breadcrumbs(Path::new("sftp://u@host:2222/home/sub"), false);
+        let slocs: Vec<_> = s.iter().map(|(_, l)| l.clone()).collect();
+        assert_eq!(
+            slocs,
+            vec![
+                Location::Path(PathBuf::from("sftp://u@host:2222")),
+                Location::Path(PathBuf::from("sftp://u@host:2222/home")),
+                Location::Path(PathBuf::from("sftp://u@host:2222/home/sub")),
+            ]
+        );
+        assert_eq!(breadcrumbs(Path::new(r"sftp://host\a"), false).last().map(|c| &c.1), Some(&Location::Path(PathBuf::from("sftp://host/a"))));
     }
 
     #[test]

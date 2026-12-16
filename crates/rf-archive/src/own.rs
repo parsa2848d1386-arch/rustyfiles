@@ -110,6 +110,8 @@ struct SmallFile {
 struct OpenFile {
     w: BufWriter<File>,
     target: PathBuf,
+    /// The file it takes the place of once it is whole (`crate::Taken::Replace`).
+    over: Option<PathBuf>,
     mtime: Option<std::time::SystemTime>,
     written: u64,
 }
@@ -205,7 +207,7 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
-        let rel = {
+        let at = {
             let mut relinked = self.sh.relinked.lock().unwrap_or_else(|p| p.into_inner());
             match crate::unlinked(self.sh.dest, &rel, e.is_dir, &mut relinked) {
                 Ok(r) => r,
@@ -215,14 +217,15 @@ impl rarchive::Sink for DiskSink<'_> {
                 }
             }
         };
-        let wanted = self.sh.dest.join(&rel);
+        let (wanted, over) = self.sh.only.settle(&rel, self.sh.dest.join(&at));
         if e.is_dir {
             std::fs::create_dir_all(&wanted)
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &wanted.display().to_string()))))?;
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
-        if self.pool.is_some() && e.size <= parwrite::SMALL {
+        // the pool only makes new files: one that takes another's place is written below
+        if self.pool.is_some() && !over && e.size <= parwrite::SMALL {
             *self.sh.current.lock().unwrap() = name;
             self.small = Some(SmallFile { wanted, mtime: mtime(e), data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
@@ -246,11 +249,12 @@ impl rarchive::Sink for DiskSink<'_> {
                 }
             }
         };
-        if target != wanted {
+        if target != wanted && !over {
             self.sh.stats.lock().unwrap().renamed += 1;
         }
         *self.sh.current.lock().unwrap() = name;
-        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, mtime: mtime(e), written: 0 });
+        let over = (over && target != wanted).then_some(wanted);
+        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, over, mtime: mtime(e), written: 0 });
         Ok(true)
     }
 
@@ -290,6 +294,11 @@ impl rarchive::Sink for DiskSink<'_> {
         if let Some(t) = o.mtime {
             let _ = file.set_modified(t);
         }
+        drop(file);
+        if let Some(Err(x)) = o.over.map(|old| crate::put_over(&target, &old)) {
+            let _ = std::fs::remove_file(&target);
+            return Err(self.fail(x));
+        }
         let mut st = self.sh.stats.lock().unwrap();
         st.files += 1;
         st.bytes += o.written;
@@ -304,6 +313,42 @@ impl Drop for DiskSink<'_> {
             drop(o.w);
             let _ = std::fs::remove_file(&o.target);
         }
+    }
+}
+
+/// Free bytes on the drive holding `dir` that this user may write (`None` where unknown: the check is then skipped).
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(windows::core::PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+#[cfg(not(windows))]
+fn free_bytes(_: &Path) -> Option<u64> {
+    None
+}
+
+/// `Err` with what is needed and what there is when the unpacked size is known to be more than the free space.
+fn room(need: u64, free: Option<u64>) -> Result<()> {
+    let Some(free) = free.filter(|&f| need > f) else { return Ok(()) };
+    let gb = |n: u64| format!("{:.2} GB", n as f64 / (1u64 << 30) as f64);
+    Err(anyhow::anyhow!(crate::tr::tr("Yeterli yer yok: arşiv {need} olarak açılıyor, hedefte {free} boş yer var.").replace("{need}", &gb(need)).replace("{free}", &gb(free))))
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::room;
+
+    #[test]
+    fn refuses_only_when_it_is_known_not_to_fit() {
+        assert!(room(10, Some(9)).is_err());
+        assert!(room(10, Some(10)).is_ok());
+        assert!(room(10, None).is_ok(), "unknown free space: go ahead as before");
+        let e = room(9 << 30, Some(8 << 30)).unwrap_err().to_string();
+        assert!(e.contains("9.00 GB") && e.contains("8.00 GB"), "{e}");
     }
 }
 
@@ -327,6 +372,24 @@ pub(crate) fn extract(
         }
     }
     std::fs::create_dir_all(dest).with_context(|| crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &dest.display().to_string()))?;
+    // (issue 3236) a RAR that unpacks to more than the drive holds failed half way with "could not write"; say it before the first byte
+    let free = free_bytes(dest);
+    if room(total, free).is_err() {
+        // Files already in the destination are written over, and their room comes back: an archive unpacked a second time
+        // over its first copy fits where the plain sum says it does not. They are only looked for when the sum says no, so
+        // an ordinary extraction asks the disk nothing more.
+        let mut taken = 0u64;
+        for e in a.entries() {
+            if let Ok(Some(rel)) = sanitize(&display_name(e))
+                && !e.is_dir
+                && only.wants(&rel)
+                && let Ok(m) = std::fs::metadata(dest.join(&rel))
+            {
+                taken = taken.saturating_add(m.len());
+            }
+        }
+        room(total, free.map(|f| f.saturating_add(taken)))?;
+    }
     let sh = Shared {
         dest,
         only,

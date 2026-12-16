@@ -1122,6 +1122,34 @@ fn transfer_inner(
     transfer_now(cx, kind, sources, dest, record, after);
 }
 
+/// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
+/// (issue 3235): Shift+F5 in the twin pane returned at once when the active pane was inside an archive, though dragging the same
+/// entries or Ctrl+C / Ctrl+V already extracted them.
+fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
+    let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
+    let (reread, noted) = reread_after();
+    let on_done: OnDone = Box::new(move |_, cx: &mut App| {
+        reread(cx);
+        cx.refresh_windows();
+    });
+    start_with(
+        cx,
+        title,
+        move |t| {
+            let cancel = t.cancel.clone();
+            let mut prog = archive_progress(&t);
+            let real = match crate::archive_view::extract_items(&sources, &|| cancel.load(Ordering::Relaxed), &mut prog) {
+                Ok(r) => r,
+                Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            noted.note(Transfer::Copy, &real, &dest);
+            fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+        },
+        Some(on_done),
+    );
+}
+
 fn transfer_now(
     cx: &mut App,
     kind: Transfer,
@@ -1133,6 +1161,13 @@ fn transfer_now(
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
         crate::archive_view::add_into(cx, archive, inner, sources);
+        return;
+    }
+    // out of an archive (Shift+F5 / F6 in the twin pane, issue 3235): the entries are extracted first, then copied the way the
+    // others are. An archive is never changed by a move, as with Ctrl+X on its entries, so a move here is a copy.
+    // (the names are looked at first: `needs_extract` asks the disk about every source, and this is the interface thread)
+    if sources.first().is_some_and(|p| crate::archive_view::is_browsable_path_by_name(p)) && crate::archive_view::needs_extract(&sources) {
+        copy_out_of_archive(cx, sources, dest);
         return;
     }
     // onto an FTP server: the server's own upload, folders with all they hold (Windows' FTP folder cannot be reached through its
@@ -1563,38 +1598,43 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
+    let taken = cx.global::<crate::settings::Settings>().extract_taken;
     let (reread, noted) = reread_after();
     let work = move |t: Arc<Tracker>| {
-        let opts = crate::archive_view::options(&archive);
-        let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let (dest, result) = match &to {
-            ExtractTo::Here => (parent.clone(), None),
-            ExtractTo::Named => {
-                let d = rf_archive::smart_extract_dir(&archive);
-                (d.clone(), Some(d))
+        // an archive inside another archive (issue 2973) is extracted from its copy and what
+        // comes out lands beside the outer archive: its own place is inside that file
+        use rf_archive::Place;
+        let mut archive = archive;
+        let mut parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        if !archive.exists() {
+            if let Some((outer, _)) = crate::archive_view::split_inside(&archive) {
+                if let Some(real) = crate::archive_view::member_file_with(&archive, &|| t.cancel.load(Ordering::Relaxed)) {
+                    parent = outer.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    archive = real;
+                }
             }
-            ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
-            // (the folder that holds the result is known once it is out: rf_archive::extract_smart_with)
-            ExtractTo::Smart => (parent.clone(), None),
-            ExtractTo::SmartInto(d) => (d.clone(), None),
+        }
+        // (stopped while the inner archive was being taken out: nothing to extract, and not a failure)
+        if t.cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let opts = crate::archive_view::options(&archive);
+        let (into, place) = match &to {
+            ExtractTo::Here => (parent.clone(), Place::Folder),
+            ExtractTo::Named => (parent.clone(), Place::Named),
+            ExtractTo::Into(d) => (d.clone(), Place::Folder),
+            ExtractTo::Smart => (parent.clone(), Place::Smart),
+            ExtractTo::SmartInto(d) => (d.clone(), Place::Smart),
         };
         // (the folder the result goes into: the archive's own, or the one picked; a folder made there is under it)
-        noted.note_made(&[match &to {
-            ExtractTo::Into(d) | ExtractTo::SmartInto(d) => d.clone(),
-            _ => parent.clone(),
-        }]);
+        noted.note_made(std::slice::from_ref(&into));
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
-        let res = match &to {
-            ExtractTo::Smart | ExtractTo::SmartInto(_) => {
-                rf_archive::extract_smart_with(&archive, &dest, &opts, &mut prog, &stop).map(|(_, r)| (r != parent).then_some(r))
-            }
-            _ => rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &stop).map(|_| result),
-        };
-        match res {
-            Ok(result) => {
-                *made2.lock() = result;
+        let mut ask = |found: &[rf_archive::Clash]| ask_taken(&t, taken, &archive, found);
+        match rf_archive::extract_asking(&archive, &into, place, &opts, &mut ask, &mut prog, &stop) {
+            Ok((_, result)) => {
+                *made2.lock() = (result != parent).then_some(result);
                 Ok(true)
             }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
@@ -1617,6 +1657,49 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
     });
     start_with(cx, title, work, Some(done));
+}
+
+/// What happens to the files whose names are taken where an archive is extracted: the question a copy asks, or what Settings says
+/// for all of them (discussion 1580).
+fn ask_taken(
+    t: &Tracker,
+    how: crate::settings::ExtractTaken,
+    archive: &std::path::Path,
+    found: &[rf_archive::Clash],
+) -> Option<Vec<rf_archive::Taken>> {
+    use crate::settings::ExtractTaken as H;
+    use rf_archive::Taken;
+    use rf_win::fastcopy::{Conflict, Resolve};
+    let all = |a: Taken| Some(vec![a; found.len()]);
+    let ask = match (how, &t.ask) {
+        (H::Ask, Some(ask)) => ask,
+        (H::Replace, _) => return all(Taken::Replace),
+        (H::Skip, _) => return all(Taken::Skip),
+        (H::KeepBoth | H::Ask, _) => return all(Taken::KeepBoth),
+    };
+    let list: Vec<Conflict> = found
+        .iter()
+        .map(|c| {
+            let there = std::fs::metadata(&c.there).ok();
+            Conflict {
+                src: archive.join(&c.name),
+                dst: c.there.clone(),
+                src_dir: false,
+                dst_dir: false,
+                src_size: c.size,
+                dst_size: there.as_ref().map_or(0, |m| m.len()),
+                src_time: u64::try_from(c.modified_ms).ok().filter(|ms| *ms > 0).map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms)),
+                dst_time: there.and_then(|m| m.modified().ok()),
+            }
+        })
+        .collect();
+    let answers = ask(&list)?.into_iter().map(|a| match a {
+        Resolve::Replace => Taken::Replace,
+        Resolve::Skip => Taken::Skip,
+        Resolve::KeepBoth => Taken::KeepBoth,
+        Resolve::As(name) => Taken::As(name),
+    });
+    Some(answers.collect())
 }
 
 /// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
